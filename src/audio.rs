@@ -54,6 +54,7 @@ static VOLUME: AtomicU8 = AtomicU8::new(60);
 static MUTED: AtomicU8 = AtomicU8::new(0);
 static OUTPUT: AtomicU8 = AtomicU8::new(0); // 0 = เลือกเอง, n = รูที่ n-1
 pub static LATE: AtomicU32 = AtomicU32::new(0); // เติมบัฟเฟอร์ไม่ทันกี่ครั้ง (= เสียงสะดุดเพราะเรา)
+static PLAYING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static READY: AtomicU8 = AtomicU8::new(0); // 0 = กำลังหา, 1 = มีการ์ด, 2 = ไม่มี
 
 // ---------- คณิตศาสตร์เล็ก ๆ (no_std ไม่มี sin/exp ให้) ----------
@@ -162,6 +163,20 @@ pub fn write(id: u32, samples: &[i16]) -> Option<usize> {
         s.push(&samples[..n * s.channels]);
         n * s.channels
     })
+}
+
+// ความเงียบ frames เฟรมนำหน้าทุกอย่างที่รออยู่
+pub fn put_first(id: u32, frames: usize) {
+    with_stream(id, |s| {
+        s.data.drain(..s.start);
+        s.start = 0;
+        s.data.splice(0..0, core::iter::repeat_n([0, 0], frames));
+    });
+}
+
+// การ์ดกำลังเดินอยู่ไหม (เติมล่วงหน้าไว้แล้ว)
+pub fn playing() -> bool {
+    PLAYING.load(Ordering::Relaxed)
 }
 
 // ใส่จนหมด รอถ้าเต็ม คืน false = สายปิด/ถูกสั่งหยุด (เรียกจากงานเบื้องหลังเท่านั้น)
@@ -508,6 +523,7 @@ fn play_card(card: &mut Hda) {
             }
             card.start();
             playing = true;
+            PLAYING.store(true, Ordering::Relaxed);
             written = 0;
             cleared = 0;
             quiet_since = now;
@@ -533,10 +549,12 @@ fn play_card(card: &mut Hda) {
             }
             card.put(written, &block[..n]);
             written += n as u64;
+            tasks::ring(tasks::SOUND);
         }
         if now - quiet_since > 100 {
             card.stop(); // เงียบมาหนึ่งวินาที (เสียงที่ค้างในบัฟเฟอร์เล่นหมดแล้ว)
             playing = false;
+            PLAYING.store(false, Ordering::Relaxed);
             continue;
         }
         tasks::sleep(2);

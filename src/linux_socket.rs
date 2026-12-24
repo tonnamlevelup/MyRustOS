@@ -817,6 +817,8 @@ fn events(object: &Object) -> u16 {
         Object::Signals(set) => if more::signals_waiting(set.load(Ordering::SeqCst)) { IN } else { 0 },
         Object::Process(pid) => if more::ended(*pid) { IN } else { 0 },
         Object::Event(e) => OUT | if e.lock().0 > 0 { IN } else { 0 },
+        Object::Sound(p) => p.events(),
+        Object::SoundCard => 0, // ไม่มีใครหมุนปุ่มของการ์ด
         Object::Epoll(list) => {
             let list = list.lock().clone();
             if list.iter().any(|w| w.fresh().0 != 0) { IN } else { 0 }
@@ -833,6 +835,7 @@ fn bells(object: &Object) -> tasks::Bells {
         Object::PipeBoth(p) => tasks::both(p.came(), p.room()),
         Object::Unix(s) => s.bells(),
         Object::Socket(_) => tasks::NET,
+        Object::Sound(_) => tasks::SOUND,
         Object::Timer(t) => tasks::bell(Arc::as_ptr(t), 0),
         Object::Event(e) => tasks::bell(Arc::as_ptr(e), 0),
         Object::Epoll(l) => watched_bells(l),

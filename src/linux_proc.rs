@@ -50,11 +50,18 @@ fn device(name: &str) -> Option<Node> {
             all.extend(names(&["fd", "stderr", "stdin", "stdout"], LINK));
             all.push((String::from("ptmx"), DEVICE));
             all.extend(names(&["pts", "shm"], FOLDER));
+            if crate::audio::ready() {
+                all.push((String::from("snd"), FOLDER));
+            }
             Node::Folder(all)
         }
         "ptmx" | "pts/ptmx" => Node::Thing(Object::Terminal(0)), // แต่ละครั้งที่เปิดได้เทอร์มินัลเสมือนอันใหม่ (ดู open)
         "pts" => Node::Folder(pty::numbers().iter().map(|n| (format!("{}", n), DEVICE)).collect()),
         _ if name.starts_with("pts/") => Node::Thing(Object::Pty(pty::find(name[4..].parse().ok()?)?, false)),
+        // การ์ดเสียงแบบ ALSA ใช้พร้อมกันกี่โปรแกรมก็ได้ (ตัวผสมเสียงรวมให้) แต่ละครั้งที่เปิดได้สายใหม่ (ดู open)
+        "snd" if crate::audio::ready() => Node::Folder(names(&["controlC0", "pcmC0D0p"], DEVICE)),
+        "snd/controlC0" if crate::audio::ready() => Node::Thing(Object::SoundCard),
+        "snd/pcmC0D0p" if crate::audio::ready() => Node::Thing(Object::Sound(sound::Pcm::open())),
         "null" => Node::Thing(Object::Null),
         "zero" => Node::Thing(Object::Zero),
         "full" => Node::Thing(Object::Full),
@@ -487,6 +494,8 @@ pub fn describe(object: &Object) -> String {
         Object::Pty(_, true) => String::from("/dev/ptmx"),
         Object::Pty(p, false) => format!("/dev/pts/{}", p.number),
         Object::Null | Object::Map(_) => String::from("/dev/null"),
+        Object::Sound(_) => String::from("/dev/snd/pcmC0D0p"),
+        Object::SoundCard => String::from("/dev/snd/controlC0"),
         Object::Zero => String::from("/dev/zero"),
         Object::Full => String::from("/dev/full"),
         Object::Random => String::from("/dev/urandom"),
@@ -505,6 +514,8 @@ pub fn describe(object: &Object) -> String {
 pub fn device_number(object: &Object, name: &str) -> u64 {
     match object {
         Object::Null => 0x103,
+        Object::SoundCard => 116 << 8,
+        Object::Sound(_) => 116 << 8 | 16,
         Object::Zero => 0x105,
         Object::Full => 0x107,
         Object::Random if name.ends_with("urandom") => 0x109,

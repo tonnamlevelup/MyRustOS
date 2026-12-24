@@ -953,10 +953,11 @@ const EVERY: Bells = [u64::MAX; 4];
 pub const NET: Bells = [1, 0, 0, 0]; // การ์ดเน็ต
 pub const DESK: Bells = [2, 0, 0, 0]; // desktop มีเรื่องให้งาน wayland
 pub const RARE: Bells = [4, 0, 0, 0]; // รอเรื่องที่ประกาศด้วย notify_event เท่านั้น
+pub const SOUND: Bells = [8, 0, 0, 0]; // ตัวผสมเสียงเพิ่งหยิบเสียงไป: สายของโปรแกรมมีที่ว่าง
 
 // กระดิ่งของสิ่งนี้ part = คนละเรื่องของสิ่งเดียวกัน (0 = มีของมา, 1 = มีที่ว่าง)
 pub fn bell<T: ?Sized>(owner: *const T, part: u64) -> Bells {
-    let n = 3 + ((owner as *const u8 as u64 >> 3) + part).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(16) % 253;
+    let n = 4 + ((owner as *const u8 as u64 >> 3) + part).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(16) % 252;
     let mut bells = [0; 4];
     bells[n as usize / 64] = 1 << (n % 64);
     bells
