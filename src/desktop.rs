@@ -3440,6 +3440,7 @@ impl Desktop {
         let ticks = now.saturating_sub(self.dock_time).min(4) as i32;
         self.dock_time = now;
         if ticks > 0 {
+            self.sync_program_windows(); // ภาพใหม่จากโปรแกรม: ดูทุก tick (อยู่ใน tick ที่เดินช้าเคยทำให้ทุกโปรแกรมได้แค่ 10 ภาพ/วินาที)
             let before = self.dock_zoom;
             self.update_dock(ticks);
             if self.dock_zoom != before {
@@ -3548,7 +3549,6 @@ impl Desktop {
             self.mark_all();
         }
         self.reap_apps();
-        self.sync_program_windows();
         // งานเบื้องหลังที่จบแล้ว: terminal ที่สั่งงานแจ้งผล, คืน stack ของงานที่จบ
         let mut changed = NO_RECT;
         for win in self.windows.iter_mut().flatten() {
