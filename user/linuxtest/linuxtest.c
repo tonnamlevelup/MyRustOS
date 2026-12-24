@@ -648,6 +648,10 @@ static void memory_tests(void) {
     for (long i = 0; i < 4 << 20; i += 4096) big[i] = 1;
     long used = resident() - before;
     check("memory costs RAM only when it is touched", (long)big > 0 && reserved < 20 && used >= 1024 && used < 1100, used);
+    u8 in[3] = {9, 9, 9};
+    /* two pages just written, and one far behind them (the kernel may hand out the next few ahead of time) */
+    long core = S3(27, big + (4 << 20) - 8192, 8192, in) | S3(27, big + (64 << 20), 4096, in + 2);
+    check("mincore tells which pages are in memory", core == 0 && in[0] == 1 && in[1] == 1 && in[2] == 0 && S3(27, big + 1, 4096, in) == -22, in[0] * 100 + in[1] * 10 + in[2]);
     check("madvise gives it back, zeroed", S3(28, big, 4 << 20, 4) == 0 && resident() - before < 40 && big[0] == 0 && big[8192] == 0, resident() - before);
     big[5] = 77;
     long child = S0(57);
@@ -854,6 +858,19 @@ done:
     S3(0, ev, &one, 8);
     check("epoll and eventfd", r == 0 && none == 0 && some == 1 && o.data == 77 && one == 3 && S3(0, ev, &one, 8) == -11, some);
     status_of(pid);
+    /* the child closes its copy: the parent goes on watching, until its own last copy is closed */
+    pid = S0(57);
+    if (pid == 0) { S1(3, ev); S1(231, 0); }
+    status_of(pid);
+    one = 5;
+    S3(1, ev, &one, 8);
+    long kept = S4(232, ep, &o, 1, 100);
+    int copy = S1(32, ev);
+    S1(3, ev);
+    long still = S4(232, ep, &o, 1, 0);
+    S1(3, copy);
+    long over = S4(232, ep, &o, 1, 0);
+    check("epoll watches the open file, not the number", kept == 1 && still == 1 && over == 0, kept * 100 + still * 10 + over);
     u64 set[16] = {0}, wait[2] = {0, 30000};
     set[a / 64] |= 1ul << (a % 64);
     r = S6(23, a + 1, set, 0, 0, wait, 0);

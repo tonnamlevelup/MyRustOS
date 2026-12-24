@@ -221,7 +221,7 @@ impl Local {
             Key::File(made.map_err(|e| if matches!(e, FsError::Exists) { -EADDRINUSE } else { errno(e) })?)
         };
         let mut names = NAMES.lock();
-        names.retain(|(_, s)| s.strong_count() > 0);
+        names.retain(|(_, s)| s.upgrade().is_some_and(|s| !s.inner.lock().closed));
         if names.iter().any(|(k, _)| *k == key) {
             return Err(-EADDRINUSE);
         }

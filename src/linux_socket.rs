@@ -14,6 +14,7 @@
 // ยังไม่มี: เข้ากลุ่ม multicast, raw socket
 
 use super::*;
+use alloc::sync::Weak;
 use super::unix::{self, Local};
 use core::sync::atomic::AtomicBool;
 use crate::net::{self, Audience, Ip, Listener, TcpStream, UdpSocket};
@@ -845,7 +846,7 @@ fn bells(object: &Object) -> tasks::Bells {
 
 fn watched_bells(list: &Arc<SpinLock<Vec<Watch>>>) -> tasks::Bells {
     let watches = list.lock().clone();
-    watches.iter().filter(|w| w.events & 0xFFFF != 0).filter_map(|w| super::object(w.fd as u64)).fold(tasks::bell(Arc::as_ptr(list), 0), |all, o| tasks::both(all, bells(&o)))
+    watches.iter().filter(|w| w.events & 0xFFFF != 0).filter_map(|w| w.object()).fold(tasks::bell(Arc::as_ptr(list), 0), |all, o| tasks::both(all, bells(o)))
 }
 
 // ของชิ้นนี้มี "ข่าว" ไปแล้วกี่เรื่อง: (มีของเข้ามากี่ครั้ง, เขียนแล้วเต็มกี่ครั้ง) None = ไม่ได้นับ
@@ -899,7 +900,7 @@ fn wake_at(o: &Object) -> u64 {
     match o {
         Object::Epoll(list) => {
             let list = list.lock().clone();
-            list.iter().filter_map(|w| object(w.fd as u64)).map(|o| more::wake_at(&o)).min().unwrap_or(u64::MAX)
+            list.iter().filter_map(|w| w.object()).map(more::wake_at).min().unwrap_or(u64::MAX)
         }
         o => more::wake_at(o),
     }
@@ -995,9 +996,13 @@ fn select(count: u64, sets: [u64; 3], end: u64) -> i64 {
 }
 
 // หนึ่ง fd ที่ epoll เฝ้าอยู่
-#[derive(Clone, Copy)]
+// เฝ้า "ไฟล์ที่เปิดไว้" ไม่ใช่เลข fd: epoll ใช้ร่วมกันหลัง fork ได้ และเลขเดียวกันในโปรแกรมลูกเป็นของลูก
+// (ลูกปิดของตัวเอง แม่ต้องยังเฝ้าต่อ) เลิกเฝ้าเมื่อ fd สุดท้ายของไฟล์นั้นถูกปิด แบบเดียวกับ Linux
+#[derive(Clone)]
 pub struct Watch {
     fd: i32,
+    file: Weak<AtomicU32>, // = Fd.flags: หนึ่งก้อนต่อการเปิดหนึ่งครั้ง อยู่จน fd สุดท้ายปิด
+    object: Object,
     events: u32, // บิต 30 = แจ้งครั้งเดียวแล้วพัก, บิต 31 = แบบ edge: แจ้งเฉพาะเมื่อมีอะไรใหม่
     data: u64,
     told: u16,        // แบบ edge: แจ้งอะไรไปแล้วบ้าง
@@ -1005,6 +1010,15 @@ pub struct Watch {
 }
 
 impl Watch {
+    // None = ถูกปิดไปแล้ว
+    fn object(&self) -> Option<&Object> {
+        (self.file.strong_count() > 0).then_some(&self.object)
+    }
+
+    fn same(&self, other: &Watch) -> bool {
+        self.fd == other.fd && self.file.ptr_eq(&other.file)
+    }
+
     // (ควรแจ้งอะไรตอนนี้, ที่พร้อมอยู่ทั้งหมด, เลขข่าว)
     // แบบธรรมดา (level) แจ้งทุกครั้งที่ถามจนกว่าจะหมด แบบ edge แจ้งเมื่อเพิ่งพร้อม หรือพร้อมอยู่แล้วแต่มีของมาเพิ่ม
     // โปรแกรมที่ใช้ edge ขอ "เขียนได้" ทิ้งไว้ตลอด ถ้าแจ้งซ้ำเรื่อย ๆ มันจะวนไม่ได้หลับ
@@ -1013,10 +1027,10 @@ impl Watch {
         if self.events & 0xFFFF == 0 {
             return NONE;
         }
-        let Some(o) = object(self.fd as u64) else { return NONE };
+        let Some(o) = self.object() else { return NONE };
         let nested = matches!(o, Object::Epoll(_));
-        let count = if self.events & 1 << 31 != 0 && !nested { news(&o) } else { None }; // อ่านก่อนดูสถานะ: พลาดข่าวไม่ได้ แจ้งเกินได้
-        let ready = events(&o) & (self.events as u16 | FAILED | HANG_UP);
+        let count = if self.events & 1 << 31 != 0 && !nested { news(o) } else { None }; // อ่านก่อนดูสถานะ: พลาดข่าวไม่ได้ แจ้งเกินได้
+        let ready = events(o) & (self.events as u16 | FAILED | HANG_UP);
         let Some(count) = count else { return (ready, ready, (0, 0)) };
         let mut fresh = ready & !self.told;
         if count.0 != self.news.0 {
@@ -1035,7 +1049,7 @@ fn leads_to(inner: &Arc<SpinLock<Vec<Watch>>>, target: &Arc<SpinLock<Vec<Watch>>
         return true;
     }
     let watches = inner.lock().clone();
-    watches.iter().any(|w| matches!(object(w.fd as u64), Some(Object::Epoll(l)) if leads_to(&l, target, depth - 1)))
+    watches.iter().any(|w| matches!(w.object(), Some(Object::Epoll(l)) if leads_to(l, target, depth - 1)))
 }
 
 fn epoll_control(epoll: u64, operation: u64, fd: u64, event: u64) -> i64 {
@@ -1051,31 +1065,32 @@ fn epoll_control(epoll: u64, operation: u64, fd: u64, event: u64) -> i64 {
         Some(Object::Epoll(inner)) if operation == 1 && leads_to(&inner, &list, 4) => return -40, // ELOOP
         _ => {}
     }
-    let new = if operation == 2 {
-        None
-    } else {
+    let Some((watched, file)) = state(|s| s.fds.get(fd as usize).and_then(|f| f.as_ref()).map(|f| (f.object.0.clone(), Arc::downgrade(&f.flags)))) else { return -EBADF };
+    let mut new = Watch { fd: fd as i32, file, object: watched, events: 0, data: 0, told: 0, news: (0, 0) };
+    if operation != 2 {
         // struct epoll_event บน x86-64 ยาว 12 ไบต์: events, data
         let Some(b) = user_slice(event, 12) else { return -EFAULT };
-        Some(Watch { fd: fd as i32, events: u32_at(&b, 0).unwrap_or(0), data: u64_at(&b, 4).unwrap_or(0), told: 0, news: (0, 0) })
-    };
+        (new.events, new.data) = (u32_at(&b, 0).unwrap_or(0), u64_at(&b, 4).unwrap_or(0));
+    }
     let result = {
         let mut list = list.lock();
-        let at = list.iter().position(|w| w.fd == fd as i32);
-        match (operation, at, new) {
-            (1, None, Some(w)) => {
-                list.push(w);
+        list.retain(|w| w.object().is_some());
+        let at = list.iter().position(|w| w.same(&new));
+        match (operation, at) {
+            (1, None) => {
+                list.push(new);
                 0
             }
-            (1, Some(_), _) => -EEXIST,
-            (2, Some(i), _) => {
+            (1, Some(_)) => -EEXIST,
+            (2, Some(i)) => {
                 list.remove(i);
                 0
             }
-            (3, Some(i), Some(w)) => {
-                list[i] = w;
+            (3, Some(i)) => {
+                list[i] = new;
                 0
             }
-            (2 | 3, None, _) => -ENOENT,
+            (2 | 3, None) => -ENOENT,
             _ => -EINVAL,
         }
     };
@@ -1095,8 +1110,12 @@ fn epoll_wait(epoll: u64, out: u64, most: u64, end: u64) -> i64 {
     loop {
         let seen = tasks::event_count();
         sweep();
-        let watches = list.lock().clone();
-        if watches.iter().any(|w| matches!(object(w.fd as u64), Some(Object::Socket(_)))) {
+        let watches = {
+            let mut list = list.lock();
+            list.retain(|w| w.object().is_some());
+            list.clone()
+        };
+        if watches.iter().any(|w| matches!(w.object(), Some(Object::Socket(_)))) {
             net::poll();
         }
         let mut bytes = Vec::new();
@@ -1108,17 +1127,17 @@ fn epoll_wait(epoll: u64, out: u64, most: u64, end: u64) -> i64 {
             if e != 0 && hits.len() < most as usize {
                 bytes.extend_from_slice(&(e as u32).to_le_bytes());
                 bytes.extend_from_slice(&w.data.to_le_bytes());
-                hits.push((w.fd, e, count));
+                hits.push((w, e, count));
             } else if w.told & !ready != 0 {
-                quiet.push((w.fd, ready));
+                quiet.push((w, ready));
             }
             if e == 0 {
-                alarm = alarm.min(object(w.fd as u64).map_or(u64::MAX, |o| wake_at(&o)));
+                alarm = alarm.min(w.object().map_or(u64::MAX, wake_at));
             }
         }
         if !quiet.is_empty() {
             for w in list.lock().iter_mut() {
-                if let Some((_, ready)) = quiet.iter().find(|q| q.0 == w.fd) {
+                if let Some((_, ready)) = quiet.iter().find(|q| q.0.same(w)) {
                     w.told &= ready;
                 }
             }
@@ -1126,9 +1145,9 @@ fn epoll_wait(epoll: u64, out: u64, most: u64, end: u64) -> i64 {
         if !hits.is_empty() {
             let mut list = list.lock();
             // หมุนตัวที่แจ้งแล้วไปท้ายแถว: fd ที่พร้อมตลอดไม่บังตัวอื่น
-            let (told, mut rest): (Vec<Watch>, Vec<Watch>) = list.drain(..).partition(|w| hits.iter().any(|h| h.0 == w.fd));
+            let (told, mut rest): (Vec<Watch>, Vec<Watch>) = list.drain(..).partition(|w| hits.iter().any(|h| h.0.same(w)));
             rest.extend(told.into_iter().map(|mut w| {
-                if let Some(&(_, e, count)) = hits.iter().find(|h| h.0 == w.fd) {
+                if let Some(&(_, e, count)) = hits.iter().find(|h| h.0.same(&w)) {
                     (w.told, w.news) = (e, count);
                 }
                 if w.events & 1 << 30 != 0 {
@@ -1149,13 +1168,16 @@ fn epoll_wait(epoll: u64, out: u64, most: u64, end: u64) -> i64 {
     }
 }
 
-// fd ถูกปิด: epoll ทุกตัวของโปรแกรมนี้เลิกเฝ้า (เลข fd เดิมอาจถูกใช้กับอย่างอื่นต่อ)
-pub fn forget_fd(fd: u64) {
+// กำลังจะปิด fd นี้ และเป็นตัวสุดท้ายของไฟล์: epoll ของโปรแกรมนี้ปล่อยของชิ้นนั้นเลย (ของโปรแกรมอื่นปล่อยเองตอนรอครั้งหน้า)
+pub fn forget(closing: &super::Fd) {
+    if Arc::strong_count(&closing.flags) > 1 {
+        return;
+    }
     let lists: Vec<_> = state(|s| {
         s.fds.iter().flatten().filter_map(|f| if let Object::Epoll(l) = &f.object.0 { Some(l.clone()) } else { None }).collect()
     });
     for list in lists {
-        list.lock().retain(|w| w.fd != fd as i32);
+        list.lock().retain(|w| w.file.as_ptr() != Arc::as_ptr(&closing.flags));
     }
 }
 

@@ -2859,7 +2859,7 @@ fn duplicate(old: u64, new: u64, flags: u64) -> i64 {
         s.fds[new as usize].replace(entry)
     });
     if let Some(f) = before {
-        socket::forget_fd(new);
+        socket::forget(&f);
         unlock_closed(&f.object.0);
         close_fd(f);
     }
@@ -3202,7 +3202,7 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
         85 => open(HERE, a, 0x241, b), // creat
         3 => match state(|s| s.fds.get_mut(a as usize).and_then(|f| f.take())) {
             Some(fd) => {
-                socket::forget_fd(a);
+                socket::forget(&fd);
                 unlock_closed(&fd.object.0);
                 close_fd(fd) // socket: คนสุดท้ายที่ถืออยู่ = วางสาย
             }
@@ -3264,6 +3264,14 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
             0
         }
         25 => remap(a, b, c, d),
+        27 => {
+            // mincore: ตอบทีละไม่เกิน 1 GB (คำตอบ 256 KB) กันขอทีเดียวทั้งที่อยู่
+            let (Some((from, to)), Some(space)) = (pages(a, b.min(1 << 30)), tasks::current_space()) else { return -EINVAL };
+            match space.with(|m| m.resident(from, to)) {
+                Some(answer) if b <= 1 << 30 => put(c, &answer),
+                _ => -ENOMEM,
+            }
+        }
         28 => advise(a, b, c),
         26 => {
             // msync: ที่เขียนผ่าน mmap ลงไฟล์ (โปรแกรมอื่นเห็นอยู่แล้ว) 4 = รอจนลงดิสก์

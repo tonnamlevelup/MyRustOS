@@ -743,18 +743,18 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> Op
                 return Some(-EINVAL);
             }
             let (first, last) = (a as usize, b.min(MAX_FDS as u64) as usize);
-            let closed: Vec<(u64, Option<Fd>)> = state(|s| {
+            let closed: Vec<Option<Fd>> = state(|s| {
                 let slots = s.fds.iter_mut().enumerate().skip(first).take_while(|(i, _)| *i <= last);
                 if c & 4 != 0 {
                     slots.for_each(|(_, f)| if let Some(f) = f { f.cloexec = true });
                     Vec::new()
                 } else {
-                    slots.filter(|(_, f)| f.is_some()).map(|(i, f)| (i as u64, f.take())).collect()
+                    slots.filter(|(_, f)| f.is_some()).map(|(_, f)| f.take()).collect()
                 }
             });
-            for (number, fd) in closed {
-                socket::forget_fd(number);
+            for fd in closed {
                 if let Some(fd) = fd {
+                    socket::forget(&fd);
                     unlock_closed(&fd.object.0);
                     close_fd(fd);
                 }

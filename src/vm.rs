@@ -1090,6 +1090,21 @@ impl AddressSpace {
         }
     }
 
+    // mincore: หน้าไหนอยู่ใน RAM ตอนนี้ (1 = อยู่) None = มีช่วงที่ไม่ได้ขอไว้
+    pub fn resident(&self, start: u64, end: u64) -> Option<Vec<u8>> {
+        let mut at = start;
+        while at < end {
+            at = self.region_at(at)?.1.end;
+        }
+        let mut out = alloc::vec![0u8; ((end - start) / 4096) as usize];
+        for (page, slot) in self.filled(start, end) {
+            // หน้าที่ปิดสิทธิ์ไว้ (PARKED) ยังอยู่ใน RAM ที่ไปอยู่ใน swap แล้วไม่นับ
+            let value = atomic(slot).load(Ordering::Relaxed);
+            out[((page - start) / 4096) as usize] = (value & PRESENT != 0 || value & SWAPPED == 0) as u8;
+        }
+        Some(out)
+    }
+
     // ข้อความแบบ /proc/self/maps
     pub fn describe(&self) -> String {
         let mut out = String::new();
