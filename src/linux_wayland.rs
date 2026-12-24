@@ -93,6 +93,35 @@ pub fn open_door() {
     let mut doors = DOORS.lock();
     doors.retain(|d| d.0 != cred.uid);
     doors.push((cred.uid, door));
+    drop(doors);
+    first_settings();
+}
+
+// ค่าเริ่มต้นของโปรแกรม GTK ให้เข้ากับ desktop ของเรา: ปุ่มปิด/ย่อ/ขยายอยู่ซ้าย (ผู้ใช้มีไฟล์ของตัวเองแล้ว = ไม่แตะ)
+// ไฟล์แรกสำหรับโปรแกรมที่อ่านค่าแบบ GNOME (GSETTINGS_BACKEND=keyfile) สองไฟล์หลังสำหรับที่เหลือ
+fn first_settings() {
+    let home = crate::users::home();
+    let gtk = "[Settings]\ngtk-decoration-layout=close,minimize,maximize:\n";
+    for (folder, file, text) in [
+        ("glib-2.0/settings", "keyfile", "[org/gnome/desktop/wm/preferences]\nbutton-layout='close,minimize,maximize:'\n"),
+        ("gtk-3.0", "settings.ini", gtk),
+        ("gtk-4.0", "settings.ini", gtk),
+    ] {
+        let mut at = format!("{}/.config", home);
+        let mut fs = FS.lock();
+        for part in core::iter::once("").chain(folder.split('/')) {
+            if !part.is_empty() {
+                at = format!("{}/{}", at, part);
+            }
+            if !fs.exists(&at) && fs.mkdir(&at).is_err() {
+                return;
+            }
+        }
+        let path = format!("{}/{}", at, file);
+        if !fs.exists(&path) {
+            let _ = fs.write(&path, text.as_bytes(), false);
+        }
+    }
 }
 
 // ตัวแปรที่บอกโปรแกรมว่ามีหน้าต่างให้ใช้ และเราไม่มีการ์ดจอให้มัน (วาดด้วย CPU)

@@ -1469,9 +1469,14 @@ impl Desktop {
                 continue;
             }
             self.open_styled(kind, &title, App::User(user), new.w, new.h, new.style, new.owner);
+            let work = self.work();
             if let Some(Some(win)) = self.order.last().map(|&slot| &mut self.windows[slot]) {
                 win.fixed = new.fixed;
                 win.shape.size = (new.w, new.h);
+                // โปรแกรมเลือกขนาดโดยไม่รู้ว่ามีแถบเมนูกับ Dock: ใหญ่เกินที่ว่างก็ขอให้เล็กลง
+                if new.raw && !new.fixed && new.owner.is_none() && (win.rect.w > work.w || win.rect.h > work.h) {
+                    win.set_rect(Rect::new(win.rect.x, work.y, win.rect.w.min(work.w), win.rect.h.min(work.h)));
+                }
             }
         }
         let mut gone = Vec::new();
