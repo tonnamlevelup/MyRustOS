@@ -56,7 +56,7 @@ impl Who {
 
     pub fn bytes(&self) -> [u8; 12] {
         let mut b = [0; 12];
-        for (i, v) in [self.pid, self.uid, self.gid].into_iter().enumerate() {
+        for (i, v) in [cage::shown(self.pid), self.uid, self.gid].into_iter().enumerate() {
             b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
         }
         b
@@ -106,7 +106,7 @@ pub struct Local {
 #[derive(PartialEq)]
 enum Key {
     File(u64), // เลขประจำไฟล์ของ socket บนดิสก์
-    Abstract(Vec<u8>),
+    Abstract(u64, Vec<u8>), // ชื่อที่ไม่มีไฟล์: แยกตามกรงเน็ต (คนในกรงโทรหาคนข้างนอกไม่ได้)
 }
 
 static NAMES: SpinLock<Vec<(Key, Weak<Local>)>> = SpinLock::new(Vec::new());
@@ -160,7 +160,7 @@ pub fn name_bytes(name: Option<&[u8]>) -> Vec<u8> {
 fn find(name: &[u8]) -> Result<Arc<Local>, i64> {
     let key = match name.first() {
         None => return Err(-EINVAL),
-        Some(0) => Key::Abstract(name.to_vec()),
+        Some(0) => Key::Abstract(state(|s| s.cage.net), name.to_vec()),
         _ => {
             let path = path_of(HERE, core::str::from_utf8(name).map_err(|_| -EINVAL)?)?;
             let fs = FS.lock();
@@ -213,7 +213,7 @@ impl Local {
             name
         };
         let key = if name[0] == 0 {
-            Key::Abstract(name.clone())
+            Key::Abstract(state(|s| s.cage.net), name.clone())
         } else {
             let path = path_of(HERE, core::str::from_utf8(&name).map_err(|_| -EINVAL)?)?;
             let mode = 0o777 & !state(|s| s.umask);
@@ -738,7 +738,10 @@ pub fn read_control(address: u64, length: u64) -> Result<(Vec<Fd>, Who), i64> {
                 }
             }
             (1, 2) if data.len() == 12 => {
-                let v = |i: usize| u32_at(data, i * 4).unwrap_or(0);
+                let v = |i: usize| match (u32_at(data, i * 4).unwrap_or(0), i) {
+                    (pid, 0) => cage::real(pid).unwrap_or(0),
+                    (id, _) => id,
+                };
                 // บอกว่าเป็นคนอื่นได้เฉพาะ root ไม่งั้นการถามว่า "ใคร" ไม่มีความหมาย
                 if !tasks::cred().is_root() && (v(0) != who.pid || v(1) != who.uid || v(2) != who.gid) {
                     return Err(-EPERM);

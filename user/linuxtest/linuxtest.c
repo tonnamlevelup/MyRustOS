@@ -273,6 +273,132 @@ static void window_tests(void) {
     S1(3, c);
 }
 
+/* The cage: what a browser asks for before it runs the code of a web page. The child plays the web page that broke out of the
+   JavaScript engine and tries everything it can think of. It answers with the number of the first thing that went wrong. */
+#define TRY(ok) do { step++; if (!(ok)) S1(231, step); } while (0)
+static long text_into(const char *path, const char *text) {
+    long f = S4(257, -100, path, 1, 0), r = f < 0 ? f : S3(1, f, text, len(text));
+    if (f >= 0) S1(3, f);
+    return r;
+}
+static void map_of(char *b, long inside, long outside) { /* "inside outside 1" */
+    int at = 0;
+    for (int k = 0; k < 2; k++) {
+        long v = k ? outside : inside; char d[12]; int n = 0;
+        do d[n++] = '0' + v % 10, v /= 10; while (v);
+        while (n) b[at++] = d[--n];
+        b[at++] = ' ';
+    }
+    b[at++] = '1'; b[at++] = '\n'; b[at] = 0;
+}
+static void prisoner(long outside, int door, int pipe_end) {
+    int step = 0, st, pair[2];
+    char mine[40], fake[40], group[40];
+    long uid = S0(102), gid = S0(104);
+    struct { unsigned short family; char path[20]; } secret = {1, "\0linuxtest-secret"};
+    map_of(mine, uid, uid); map_of(fake, 0, uid); map_of(group, gid, gid);
+    TRY(S0(39) == 1 && S0(186) == 1);                                       /* number 1 in a world of its own */
+    TRY(S0(110) == 0);                                                      /* the parent is out of sight */
+    TRY(S2(62, outside, 9) == -3 && S3(234, outside, outside, 9) == -3);    /* nobody out there to kill */
+    TRY(S2(62, -outside, 9) == -3);
+    TRY(S2(434, outside, 0) == -3);
+    TRY(text_into("/proc/self/uid_map", fake) == -1);                       /* cannot call itself root */
+    TRY(text_into("/proc/self/uid_map", mine) == len(mine));
+    TRY(text_into("/proc/self/uid_map", mine) == -1);                       /* only once */
+    TRY(text_into("/proc/self/gid_map", group) == -1 && text_into("/proc/self/setgroups", "deny") == 4 && text_into("/proc/self/gid_map", group) == len(group));
+    TRY(S0(102) == uid && S1(105, 0) == -1);                                /* still the same user, not root */
+    TRY(S3(41, 2, 1, 0) < 0 && S3(41, 10, 2, 0) < 0);                       /* no network */
+    long u = S3(41, 1, 1, 0);
+    TRY(S3(42, u, &secret, 19) == -111);                                    /* names without a file stop at the wall as well */
+    TRY(S1(161, "/tmp") == -1);                                             /* only into the empty room */
+    TRY(S1(161, "/proc/self/fdinfo/") == 0 && S1(80, "/") == 0);
+    TRY(S4(257, -100, "/etc/passwd", 0, 0) == -2 && S4(257, -100, "/proc/self/status", 0, 0) == -2 && S4(257, -100, "/dev/null", 0, 0) == -2);
+    TRY(S4(257, -100, "../../../etc/passwd", 0, 0) == -2 && S4(257, -100, "/tmp", 0x10000, 0) == -2 && S4(257, -100, "/home/../etc/passwd", 0, 0) == -2);
+    TRY(S4(257, -100, "/x", 0x41, 0666) < 0 && S2(83, "/x", 0777) < 0 && S2(82, "/etc/passwd", "/y") < 0);
+    TRY(S4(257, door, "../etc/passwd", 0, 0) == -2 && S4(257, door, "self/../../etc/passwd", 0, 0) == -2); /* nor up from a folder opened before */
+    TRY(S3(59, "/bin/sh", 0, 0) < 0);
+    long kid = S2(56, 17, 0);
+    if (!kid) S1(231, S0(39) == 2 && S0(110) == 1 ? 0 : 1);
+    TRY(kid == 2 && S4(61, -1, &st, 0, 0) == 2 && st == 0);                 /* its children count on from there */
+    kid = S2(56, 0x20000000 | 17, 0);                                       /* a cage in the cage */
+    if (!kid) S1(231, S0(39) == 1 && S2(62, 2, 0) == -3 ? 0 : 1);
+    TRY(kid == 3 && status_of(kid) == 0);
+    struct { u32 version; int pid; } head = {0x20080522, 0};
+    u32 none[6] = {0}, all[6] = {~0u, ~0u, 0, 0x1FF, 0x1FF, 0};
+    TRY(S2(126, &head, none) == 0 && S2(126, &head, all) == -1);            /* rights given away do not come back */
+    TRY(S1(161, "/") == -1 && S2(56, 0x20000000 | 17, 0) == -1);
+    TRY(S4(53, 1, 1, 0, pair) == 0);                                        /* what it may keep still works */
+    if (!S0(57)) for (;;) S0(34);                                           /* left behind: must end together with number 1 */
+    S3(1, pipe_end, "x", 1);
+    S1(231, 0);
+}
+
+static volatile long trap_data, trap_call, trap_code;
+static void on_trap(int n, u8 *info, u8 *context) {
+    trap_data = *(int *)(info + 4); trap_code = *(int *)(info + 8); trap_call = *(int *)(info + 24);
+    if (*(long *)(context + 40 + 13 * 8) == trap_call) *(long *)(context + 40 + 13 * 8) = 1234; /* the answer of the call */
+}
+typedef struct { u16 code; u8 yes, no; u32 k; } Step;
+static long filter(Step *s, int n) { struct { u16 n; Step *s; } p = {n, s}; return S3(317, 1, 0, &p); }
+static void filtered(void *unused) { S1(231, S0(110) == -7 ? 0 : 1); }
+static void watched(int kind) {
+    int step = 0;
+    Step good[] = {{0x20, 0, 0, 4}, {0x15, 1, 0, 0xC000003E}, {6, 0, 0, 0x80000000}, {0x20, 0, 0, 0}, {0x15, 0, 1, 110}, {6, 0, 0, 0x50007},
+        {0x15, 0, 1, 999}, {6, 0, 0, 0x30037}, {0x15, 0, 1, 63}, {6, 0, 0, 0x80000000}, {0x15, 0, 3, 157}, {0x20, 0, 0, 16}, {0x15, 0, 1, 77}, {6, 0, 0, 0x50009}, {6, 0, 0, 0x7FFF0000}};
+    Step far[] = {{0x15, 200, 0, 1}, {6, 0, 0, 0x7FFF0000}}, open_end[] = {{0, 0, 0, 1}}, outside[] = {{0x20, 0, 0, 64}, {6, 0, 0, 0}}, loose[] = {{6, 0, 0, 0x7FFF0000}};
+    TRY(S3(317, 1, 0, 0) == -14);
+    TRY(filter(good, 15) == -13);                                           /* first the promise never to gain rights */
+    TRY(S6(157, 39, 0, 0, 0, 0, 0) == 0 && S6(157, 38, 1, 0, 0, 0, 0) == 0 && S6(157, 39, 0, 0, 0, 0, 0) == 1);
+    TRY(filter(far, 2) == -22 && filter(open_end, 1) == -22 && filter(outside, 2) == -22 && filter(good, 0) == -22);
+    TRY(S0(110) > 0 && filter(good, 15) == 0);
+    TRY(S0(110) == -7 && S0(39) > 0);                                       /* one call gets an error, the rest go on */
+    TRY(S6(157, 77, 0, 0, 0, 0, 0) == -9 && S6(157, 21, 0, 0, 0, 0, 0) == 2); /* it sees the arguments */
+    TRY(filter(loose, 1) == 0 && S0(110) == -7);                            /* a second filter cannot loosen the first */
+    handle(31, on_trap, 4);
+    TRY(S0(999) == 1234 && trap_data == 0x37 && trap_call == 999 && trap_code == 1); /* the program answers by itself */
+    long kid = S0(57);
+    if (!kid) S1(231, S0(110) == -7 ? 0 : 1);
+    TRY(status_of(kid) == 0);                                               /* children have it too */
+    if (kind == 1) { static Thread t; begin(&t, filtered, 0); for (;;) S0(34); } /* and threads */
+    handle(31, 0, 0);
+    if (kind == 2) S0(999);                                                 /* nobody answers: the end */
+    if (kind == 3) { static char name[400]; S1(63, name); }
+    S1(231, 0);
+}
+static void cage_tests(void) {
+    int ends[2]; char c;
+    struct { unsigned short family; char path[20]; } secret = {1, "\0linuxtest-secret"};
+    long server = S3(41, 1, 1, 0), door = S4(257, -100, "/proc", 0x10000, 0), me = S0(39), st;
+    S3(49, server, &secret, 19); S2(50, server, 5);
+    S2(293, ends, 0);
+    check("walls we do not have are refused (mount, ipc, names)", S1(272, 0x20000) == -1 && S1(272, 0x8000000) == -1 && S2(56, 0x4000000 | 17, 0) == -1, S1(272, 0x20000));
+    check("an ordinary user cannot leave the ground without a cage", S1(161, "/proc/self/fdinfo") == -1 && S2(56, 0x20000000 | 17, 0) == -1 && S2(56, 0x40000000 | 17, 0) == -1, S1(161, "/tmp"));
+    long pid = S2(56, 0x70000000 | 17, 0);
+    if (!pid) prisoner(me, door, ends[1]);
+    S1(3, ends[1]);
+    st = status_of(pid);
+    check("a program in the cage cannot get out", pid > 1 && st == 0, st >> 8);
+    int first = S3(0, ends[0], &c, 1), rest = S3(0, ends[0], &c, 1); /* the end of the pipe: the one it left behind is gone */
+    check("everybody in the cage ends with number 1", first == 1 && rest == 0, rest);
+    pid = S0(57);
+    if (!pid) watched(0);
+    st = status_of(pid);
+    check("seccomp: a filter decides which system calls work", st == 0, st);
+    pid = S0(57);
+    if (!pid) watched(1);
+    st = status_of(pid);
+    check("seccomp: threads carry the filter", st == 0, st);
+    pid = S0(57);
+    if (!pid) watched(2);
+    st = status_of(pid);
+    check("seccomp: SIGSYS ends a program that does not expect it", (st & 127) == 31, st);
+    pid = S0(57);
+    if (!pid) watched(3);
+    st = status_of(pid);
+    check("seccomp: a forbidden call ends the program", (st & 127) == 31, st);
+    S1(3, server); S1(3, door); S1(3, ends[0]);
+}
+
 static void fd_tests(void) {
     char text[400];
     u64 n = 0, t1[2], t2[2];
@@ -371,7 +497,7 @@ static void fd_tests(void) {
     S2(160, 7, limit);
     check("RLIMIT_NOFILE is kept", set_ok && last == -24 && many < 40 && many > 20, many);
     char name[16] = {0};
-    check("prctl names a thread, and never claims a sandbox", S2(157, 15, "renamed") == 0 && S2(157, 16, name) == 0 && same(name, "renamed") && S3(157, 22, 2, 0) == -22 && S1(272, 0x10000000) == -1, 0);
+    check("prctl names a thread, and never claims a wall that is not there", S2(157, 15, "renamed") == 0 && S2(157, 16, name) == 0 && same(name, "renamed") && S3(157, 22, 2, 0) == -14 && S3(157, 22, 1, 0) == -22 && S1(272, 0x20000) == -1, 0);
     S2(228, 1, t1);
     int steps = 0;
     for (int i = 0; i < 2000; i++) { S2(228, 1, t2); if (t2[0] < t1[0] || (t2[0] == t1[0] && t2[1] < t1[1])) { steps = -1; break; } if (t2[1] != t1[1]) steps++; memcpy(t1, t2, 16); }
@@ -976,6 +1102,7 @@ __attribute__((used)) static void start(u64 *sp) {
     thread_tests();
     unix_tests();
     window_tests();
+    cage_tests();
     fd_tests();
     memory_tests();
     lock_tests();

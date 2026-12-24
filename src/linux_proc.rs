@@ -246,6 +246,15 @@ fn uuid(b: &[u8; 16]) -> String {
 
 // ---------- /proc/PID ----------
 
+// แผนที่ผู้ใช้ของตัวเอง (0 = uid_map, 1 = gid_map, 2 = setgroups) ของคนอื่นเขียนไม่ได้
+pub fn own_map(path: &str) -> Option<u8> {
+    let (pid, what) = path.strip_prefix("proc/")?.split_once('/')?;
+    if !matches!(pid, "self" | "thread-self") && pid.parse() != Ok(tasks::current_process()) {
+        return None;
+    }
+    ["uid_map", "gid_map", "setgroups"].iter().position(|n| *n == what).map(|i| i as u8)
+}
+
 // เจ้าของของที่แต่งขึ้น: /proc/PID เป็นของคนที่รันโปรแกรมนั้น (ps, htop ดูจากตรงนี้) นอกนั้นของ root
 pub fn owner_of(path: &str) -> (u32, u32) {
     let first = path.strip_prefix("proc/").and_then(|p| p.split('/').next()).unwrap_or("");
@@ -263,6 +272,8 @@ struct About {
     exe: String,
     cwd: String,
     root: Arc<str>,
+    cage: cage::Cage,
+    filtered: bool,
     ids: Ids,
     blocked: u64,
     pending: u64,
@@ -284,6 +295,8 @@ fn about(pid: u32) -> Option<About> {
         exe: s.exe.clone(),
         cwd: s.cwd.clone(),
         root: s.root.clone(),
+        cage: s.cage.clone(),
+        filtered: s.threads.first().is_some_and(|t| t.filter.is_some()),
         ids: s.ids,
         blocked: s.threads.first().map_or(0, |t| t.blocked),
         pending: s.pending,
@@ -303,11 +316,11 @@ fn of_process(pid: u32, path: &str) -> Option<Node> {
     let (first, rest) = path.split_once('/').unwrap_or((path, ""));
     match first {
         "" => {
-            let mut list = names(&["cgroup", "cmdline", "comm", "environ", "limits", "loginuid", "maps", "mountinfo", "mounts", "oom_score", "oom_score_adj", "stat", "statm", "status"], FILE);
+            let mut list = names(&["cgroup", "cmdline", "comm", "environ", "gid_map", "limits", "loginuid", "maps", "mountinfo", "mounts", "oom_score", "oom_score_adj", "setgroups", "stat", "statm", "status", "uid_map"], FILE);
             list.push((String::from("task"), FOLDER));
             if mine {
                 list.extend(names(&["cwd", "exe", "root"], LINK));
-                list.push((String::from("fd"), FOLDER));
+                list.extend(names(&["fd", "fdinfo", "ns"], FOLDER));
             }
             return Some(Node::Folder(list));
         }
@@ -352,6 +365,17 @@ fn of_process(pid: u32, path: &str) -> Option<Node> {
             }
             return of_process(pid, inner);
         }
+        "ns" if mine => {
+            const SPACES: [&str; 4] = ["net", "pid", "pid_for_children", "user"];
+            if rest.is_empty() {
+                return Some(Node::Folder(names(&SPACES, LINK)));
+            }
+            // ปลายทางของทางลัดนี้ไม่ใช่ไฟล์จริง: มีไว้ให้ "มีอยู่" เวลาโปรแกรมเช็ก
+            if let Some(what) = rest.strip_suffix(".space") {
+                return SPACES.contains(&what).then(|| Node::Text(String::new()));
+            }
+            return cage::space_link(&about?.cage, rest).map(|t| Node::Link(t, Some(format!("proc/{}/ns/{}.space", pid, rest))));
+        }
         "exe" if mine && rest.is_empty() => return Some(place(&about?.exe)),
         "cwd" if mine && rest.is_empty() => return Some(place(&about?.cwd)),
         "root" if mine && rest.is_empty() => return Some(place(&about?.root)),
@@ -395,15 +419,23 @@ fn of_process(pid: u32, path: &str) -> Option<Node> {
                 if pid == me { cred.groups().iter().map(|g| format!("{} ", g)).collect::<String>() } else { String::new() }));
             let swap = if pid == me { tasks::current_space().map_or(0, |s| s.with(|m| m.swapped)) } else { 0 };
             out.push_str(&format!("VmPeak:\t{0:>8} kB\nVmSize:\t{0:>8} kB\nVmHWM:\t{1:>8} kB\nVmRSS:\t{1:>8} kB\nVmSwap:\t{2:>8} kB\nThreads:\t{3}\n", size * 4, here * 4, swap * 4, t.threads));
-            let caps = if ids.user[1] == 0 { u64::MAX >> 23 } else { 0 };
-            out.push_str(&format!("SigPnd:\t{0:016x}\nShdPnd:\t{0:016x}\nSigBlk:\t{1:016x}\nCapInh:\t{2:016x}\nCapPrm:\t{3:016x}\nCapEff:\t{3:016x}\nCapBnd:\t{3:016x}\nCapAmb:\t{2:016x}\nNoNewPrivs:\t0\nSeccomp:\t0\nCpus_allowed_list:\t0-{4}\n",
-                about.as_ref().map_or(0, |a| a.pending), about.as_ref().map_or(0, |a| a.blocked), 0, caps, tasks::cores() - 1));
+            let caps = match &about {
+                Some(a) if a.cage.user.is_some() => a.cage.caps,
+                _ => if ids.user[1] == 0 { u64::MAX >> 23 } else { 0 },
+            };
+            out.push_str(&format!("SigPnd:\t{0:016x}\nShdPnd:\t{0:016x}\nSigBlk:\t{1:016x}\nCapInh:\t{2:016x}\nCapPrm:\t{3:016x}\nCapEff:\t{3:016x}\nCapBnd:\t{3:016x}\nCapAmb:\t{2:016x}\nNoNewPrivs:\t{5}\nSeccomp:\t{6}\nCpus_allowed_list:\t0-{4}\n",
+                about.as_ref().map_or(0, |a| a.pending), about.as_ref().map_or(0, |a| a.blocked), 0, caps, tasks::cores() - 1,
+                about.as_ref().is_some_and(|a| a.cage.no_new_rights) as u32, if about.as_ref().is_some_and(|a| a.filtered) { 2 } else { 0 }));
             out
         }
         "mounts" => mounts().iter().map(|m| format!("{} {} {} rw,relatime 0 0\n", m.0, m.1, m.2)).collect(),
         "mountinfo" => mounts().iter().enumerate().map(|(i, m)| format!("{} {} 0:{} / {} rw,relatime - {} {} rw\n", i + 1, (i > 0) as u32, i + 1, m.1, m.2, m.0)).collect(),
         "limits" => String::from("Limit                     Soft Limit           Hard Limit           Units     \n"),
         "cgroup" => String::from("0::/\n"),
+        "uid_map" | "gid_map" | "setgroups" => {
+            let a = about?;
+            cage::map_text(&a.cage, path, a.ids.user[1], a.ids.group[1])
+        }
         "oom_score" | "oom_score_adj" => String::from("0\n"),
         "loginuid" => format!("{}\n", u32::MAX),
         _ => return None,
@@ -454,7 +486,7 @@ pub fn describe(object: &Object) -> String {
         },
         Object::Pty(_, true) => String::from("/dev/ptmx"),
         Object::Pty(p, false) => format!("/dev/pts/{}", p.number),
-        Object::Null => String::from("/dev/null"),
+        Object::Null | Object::Map(_) => String::from("/dev/null"),
         Object::Zero => String::from("/dev/zero"),
         Object::Full => String::from("/dev/full"),
         Object::Random => String::from("/dev/urandom"),

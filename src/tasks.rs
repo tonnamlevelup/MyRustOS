@@ -115,6 +115,7 @@ struct Slot {
     killable: bool, // งานของผู้ใช้ สั่งหยุดได้ (งานระบบสั่งไม่ได้)
     stop: bool,     // มีคนขอให้หยุด งานต้องเช็กเองแล้วจบ (หยุดกะทันหันอาจทิ้งล็อกค้าง)
     detached: bool, // ไม่มีใครรอผล จบแล้วล้างช่องทิ้งได้เลย
+    caged: bool,    // โปรแกรม Linux ที่อยู่ในกรง (linux_cage.rs): ทุก system call ต้องผ่านด่านก่อน
     cpu_ticks: u64, // ได้ CPU ไปกี่ tick รวม
     window_ticks: u32,
     cpu_percent: u32, // % CPU ในวินาทีที่แล้ว
@@ -171,6 +172,7 @@ impl Slot {
         process: 0,
         fs_base: 0,
         clear_tid: 0,
+        caged: false,
         signal: false,
         futex_woken: false,
         group_end: None,
@@ -641,6 +643,23 @@ pub fn set_process_cred(cred: Cred) {
     });
 }
 
+// โปรแกรมปัจจุบัน (ทุก thread) เข้าไปอยู่ในกรงแล้ว ออกไม่ได้
+pub fn set_caged() {
+    with(|s| {
+        let process = s.slots[s.current()].process;
+        s.slots.iter_mut().filter(|t| t.process == process && process != 0).for_each(|t| t.caged = true);
+    });
+}
+
+pub fn caged() -> bool {
+    with(|s| s.slots[s.current()].caged)
+}
+
+// เปลี่ยนรากของระบบไฟล์ของโปรแกรมนี้ (chroot)
+pub fn set_root(process: u32, root: u8) {
+    with(|s| s.slots.iter_mut().filter(|t| t.process == process && process != 0).for_each(|t| t.cred.root = root));
+}
+
 pub fn current_id() -> u32 {
     with(|s| s.slots[s.current()].id)
 }
@@ -697,12 +716,13 @@ pub fn spawn_thread(new: NewThread) -> Result<u32, ThreadError> {
     context.frame.rflags = 0x202;
     context.frame.rsp = new.stack;
     context.frame.rdi = new.argument;
-    clone_thread(context, new.fs_base, new.clear_tid, [0; 2])
+    clone_thread(context, new.fs_base, new.clear_tid, [0; 2], |id| id)
 }
 
 // thread ใหม่ที่เริ่มจากรีจิสเตอร์ชุดนี้ (clone ของ Linux: เหมือนคนสร้างทุกอย่าง ยกเว้น rax กับ stack)
 // write_id = ที่อยู่ในโปรแกรมที่ต้องเขียนหมายเลข thread ลงไป "ก่อน" มันเริ่มทำงาน (0 = ไม่ต้อง) ผู้เรียกตรวจที่อยู่แล้ว
-pub fn clone_thread(mut context: Context, fs_base: u64, clear_tid: u64, write_id: [u64; 2]) -> Result<u32, ThreadError> {
+// name = หมายเลขนี้ที่โปรแกรมเองเห็น (ในกรงมีเลขชุดของตัวเอง)
+pub fn clone_thread(mut context: Context, fs_base: u64, clear_tid: u64, write_id: [u64; 2], name: impl FnOnce(u32) -> u32) -> Result<u32, ThreadError> {
     // thread ที่จบแล้วยังกินช่องจนกว่าจะมีคนล้าง โปรแกรมที่สร้าง thread รัว ๆ รอ desktop ล้างให้ไม่ทัน
     reap();
     if crate::heap::free_bytes() < crate::process::KERNEL_RESERVE + USER_STACK {
@@ -713,9 +733,9 @@ pub fn clone_thread(mut context: Context, fs_base: u64, clear_tid: u64, write_id
     context.frame.ss = crate::gdt::USER_DATA_SELECTOR as u64;
     let now = crate::pic::ticks();
     let id = with(|s| {
-        let (process, cr3, low, name, stop) = {
+        let (process, cr3, low, title, stop, caged) = {
             let me = &s.slots[s.current()];
-            (me.process, me.cr3, me.low, me.name, me.stop)
+            (me.process, me.cr3, me.low, me.name, me.stop, me.caged)
         };
         let alive = s.slots.iter().filter(|t| t.process == process && !matches!(t.state, State::Free | State::Done(_))).count();
         if stop || alive >= MAX_THREADS {
@@ -731,7 +751,8 @@ pub fn clone_thread(mut context: Context, fs_base: u64, clear_tid: u64, write_id
         (slot.nice, slot.used, slot.spent, slot.waits_for) = (nice, used, 0, 0);
         slot.id = id;
         slot.cred = cred;
-        slot.name = name;
+        slot.name = title;
+        slot.caged = caged;
         slot.state = State::Parked; // ยังไม่ให้เริ่ม: ต้องเขียนหมายเลขลงโปรแกรมก่อน
         slot.context = context;
         (slot.stack, slot.stack_size) = (stack, USER_STACK);
@@ -757,7 +778,8 @@ pub fn clone_thread(mut context: Context, fs_base: u64, clear_tid: u64, write_id
         Some(id)
     });
     if let Some(id) = id {
-        write_id.into_iter().filter(|&a| a != 0).for_each(|a| { crate::vm::poke(a, id); });
+        let seen = name(id);
+        write_id.into_iter().filter(|&a| a != 0).for_each(|a| { crate::vm::poke(a, seen); });
         unpark(&[id]);
     }
     if id.is_none() {
@@ -768,7 +790,8 @@ pub fn clone_thread(mut context: Context, fs_base: u64, clear_tid: u64, write_id
 
 // โปรแกรมใหม่ที่เริ่มจากสถานะที่ให้มา (fork ของ Linux): มีหน่วยความจำและหมายเลขของตัวเอง ไม่ใช่ thread
 // id จาก reserve_id
-pub fn spawn_process(id: u32, mut context: Context, space: Arc<crate::vm::Space>, fs_base: u64) -> Result<(), ThreadError> {
+// caged = เกิดมาในกรงใหม่ (ถ้าแม่อยู่ในกรง ลูกอยู่ด้วยเสมอ)
+pub fn spawn_process(id: u32, mut context: Context, space: Arc<crate::vm::Space>, fs_base: u64, caged: bool) -> Result<(), ThreadError> {
     if crate::heap::free_bytes() < crate::process::KERNEL_RESERVE + USER_STACK {
         return Err(ThreadError::NoMemory);
     }
@@ -785,6 +808,7 @@ pub fn spawn_process(id: u32, mut context: Context, space: Arc<crate::vm::Space>
         }
         let free = s.free_slot()?;
         let (name, cred) = (s.slots[me].name, s.slots[me].cred);
+        let caged = caged || s.slots[me].caged;
         let (nice, used) = (s.slots[s.current()].nice, s.floor);
         let slot = &mut s.slots[free];
         (slot.nice, slot.used, slot.spent, slot.waits_for) = (nice, used, 0, 0);
@@ -792,6 +816,7 @@ pub fn spawn_process(id: u32, mut context: Context, space: Arc<crate::vm::Space>
         slot.process = id;
         slot.cred = cred;
         slot.name = name;
+        slot.caged = caged;
         slot.context = context;
         (slot.stack, slot.stack_size) = (stack, USER_STACK);
         slot.killable = true;

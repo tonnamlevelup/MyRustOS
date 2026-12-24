@@ -213,7 +213,7 @@ fn wait_id(kind: u64, id: u64, info: u64, options: u64, usage: u64) -> Result<i6
         let b = match &done {
             Some(d) => {
                 let (code, status) = if d.status & 0x7F == 0 { (1, d.status >> 8 & 0xFF) } else { (2, d.status & 0x7F) };
-                Sender { code, pid: d.pid, uid: tasks::cred().uid, status: status as i32 }.info(SIGCHLD)
+                Sender { code, pid: d.shown, uid: tasks::cred().uid, status: status as i32 }.info(SIGCHLD)
             }
             None => [0; 128],
         };
@@ -294,6 +294,12 @@ pub fn usage_bytes(ns: u64) -> Vec<u8> {
 
 // ---------- ชื่อและตัวเลือกของโปรแกรม (prctl) ----------
 
+// สิทธิ์พิเศษที่มีผลอยู่ (capability): ในกรง = เฉพาะเรื่องในโลกย่อยนั้น
+fn rights_now() -> u64 {
+    let cage = state(|s| s.cage.clone());
+    if cage.user.is_some() { cage.caps } else if tasks::cred().is_root() { u64::MAX >> 23 } else { 0 }
+}
+
 fn process_control(what: u64, a: u64, b: u64) -> i64 {
     match what {
         1 if a <= 64 => state(|s| {
@@ -318,13 +324,17 @@ fn process_control(what: u64, a: u64, b: u64) -> i64 {
             out[..n].copy_from_slice(&name.as_bytes()[..n]);
             put(a, &out)
         }
-        21 => 0,  // GET_SECCOMP: ไม่ได้ถูกกรอง ซึ่งเป็นความจริง (SET = EINVAL ข้างล่าง)
+        21 => if thread(|t| t.filter.is_some()) { 2 } else { 0 }, // GET_SECCOMP
+        22 if a == 2 => cage::add_filter(b, false), // SET_SECCOMP แบบตัวกรอง (แบบ strict ไม่มี)
         23 if a <= 40 => tasks::cred().is_root() as i64,
         29 => 0,
         30 => 50_000,
         // NO_NEW_PRIVS: exec ของเราไม่เคยเพิ่มสิทธิ์ให้ใคร (ไม่มี setuid) สัญญานี้จึงจริงเสมอ
-        38 if a == 1 && b == 0 => 0,
-        39 => 1,
+        38 if a == 1 && b == 0 => {
+            state(|s| s.cage.no_new_rights = true);
+            0
+        }
+        39 => state(|s| s.cage.no_new_rights) as i64,
         _ => -EINVAL,
     }
 }
@@ -584,17 +594,25 @@ fn identity(number: u64, a: u64, b: u64, c: u64) -> Option<i64> {
             0
         }
         161 => match path_at(HERE, a) {
-            Ok(_) if !tasks::cred().is_root() => -EPERM,
+            Ok(_) if !state(|s| s.cage.clone()).may(cage::SYS_CHROOT) => -EPERM,
+            // โฟลเดอร์ใน /proc ของโปรแกรมที่กำลังจะจบ = วิธีที่ Chromium ขอ "รากที่ไม่มีอะไรเลย"
+            Ok(path) if path == cage::VOID || path.starts_with("proc/") && path.ends_with("/fdinfo") && matches!(proc::node(&path), Some(Node::Folder(_))) => {
+                let Some(number) = FS.lock().add_root(cage::VOID) else { return Some(-ENOMEM) };
+                for pid in share(|s| s.root = Arc::from(cage::VOID)) {
+                    tasks::set_root(pid, number);
+                }
+                0
+            }
+            Ok(_) if !tasks::cred().is_root() => -EPERM, // คนที่เป็นใหญ่แค่ในกรง: เข้ารากว่างได้อย่างเดียว
             Ok(path) => {
                 let path = FS.lock().real(&path, true).into_owned();
                 if !FS.lock().is_dir(&path) {
                     return Some(-ENOTDIR);
                 }
                 let Some(number) = FS.lock().add_root(&path) else { return Some(-ENOMEM) };
-                let mut cred = tasks::cred();
-                cred.root = number;
-                tasks::set_process_cred(cred);
-                state(|s| s.root = Arc::from(path));
+                for pid in share(|s| s.root = Arc::from(path.as_str())) {
+                    tasks::set_root(pid, number);
+                }
                 0
             }
             Err(e) => e,
@@ -670,18 +688,27 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> Op
                 put(a, &0x2008_0522u32.to_le_bytes());
                 return Some(if b == 0 { 0 } else { -EINVAL });
             }
-            let all = if tasks::cred().is_root() { u64::MAX >> 23 } else { 0 };
+            let all = rights_now();
             let (low, high) = (all as u32, (all >> 32) as u32);
             let out: Vec<u8> = [low, low, 0, high, high, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
             if b == 0 { 0 } else { put(b, &out[..if version == 0x1998_0330 { 12 } else { 24 }]) }
         }
         126 => {
-            // capset: สิทธิ์ของเรามีแค่สองแบบ (root ครบ คนอื่นไม่มี) ขอให้เป็นอย่างที่เป็นอยู่แล้ว = ได้ อย่างอื่นทำไม่ได้
-            // (Chromium สั่ง "ทิ้งสิทธิ์พิเศษทั้งหมด" ก่อนเริ่มงาน ผู้ใช้ธรรมดาไม่มีอยู่แล้ว)
+            // capset: นอกกรงมีแค่สองแบบ (root ครบ คนอื่นไม่มี) ขอให้เป็นอย่างที่เป็นอยู่แล้ว = ได้ อย่างอื่นทำไม่ได้
+            // ในกรงทิ้งสิทธิ์ที่มีได้ทีละอย่าง (Chromium ทิ้งทั้งหมดก่อนแตะหน้าเว็บ) เพิ่มไม่ได้
             let Some(version) = user_slice(a, 4).and_then(|b| u32_at(&b, 0)) else { return Some(-EFAULT) };
             let words = if version == 0x1998_0330 { 3usize } else { 6 };
             let Some(want) = user_slice(b, words as u64 * 4) else { return Some(-EFAULT) };
-            let now = if tasks::cred().is_root() { u64::MAX >> 23 } else { 0 };
+            let now = rights_now();
+            if state(|s| s.cage.user.is_some()) {
+                let set = |k: usize| (0..words / 3).map(|i| (u32_at(&want, (i * 3 + k) * 4).unwrap_or(u32::MAX) as u64) << (32 * i)).fold(0, |a, b| a | b);
+                let (using, allowed) = (set(0), set(1));
+                if using & !allowed != 0 || allowed & !now != 0 {
+                    return Some(-EPERM);
+                }
+                state(|s| s.cage.caps = using);
+                return Some(0);
+            }
             // ชุดละสามคำ: ใช้อยู่, ใช้ได้, ส่งต่อได้ | ชุดแรก = 32 บิตล่าง
             let same = (0..words / 3).all(|i| {
                 let part = (now >> (32 * i)) as u32;
@@ -738,13 +765,14 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> Op
         133 => path_at(HERE, a).map_or_else(|e| e, |p| make_node(&p, b)),
         259 => path_at(a, b).map_or_else(|e| e, |p| make_node(&p, c)),
         // ห้องแยก (namespace), mount, โมดูล ฯลฯ: ไม่มี และต้องไม่แกล้งว่ามี
-        272 => if a & !0x600 == 0 { 0 } else { -EPERM },
+        272 => cage::unshare(a),
+        317 => cage::seccomp(a, b, c),
         165 | 166 | 308 | 155 | 169 | 175 | 176 | 313 | 246 | 167 | 168 | 170 | 171 | 164 | 227 | 305 | 159 => -EPERM,
         303 | 304 => -ENOTSUP,
         // โปรแกรมลองถามก่อนใช้ และมีทางสำรองเมื่อไม่มี: ไม่ต้องจดลง serial
         297 => kill_thread(b as u32, c as u32), // rt_tgsigqueueinfo
         329..=331 => -ENOSYS, // กุญแจหน่วยความจำ (pkey): CPU มีแต่เรายังไม่เปิด
-        435 | 437 | 253 | 254 | 255 | 294 | 314 | 315 | 317 | 334 | 203 | 425..=427 | 428..=433 | 442..=446 | 449..=462 | 298 | 321 | 323 | 300 | 301 | 248..=250 | 101 | 310 | 311 | 312 => -ENOSYS,
+        435 | 437 | 253 | 254 | 255 | 294 | 314 | 315 | 334 | 203 | 425..=427 | 428..=433 | 442..=446 | 449..=462 | 298 | 321 | 323 | 300 | 301 | 248..=250 | 101 | 310 | 311 | 312 => -ENOSYS,
         _ => return None,
     })
 }

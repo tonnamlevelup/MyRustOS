@@ -206,6 +206,9 @@ fn open_socket(family: u64, kind: u64, protocol: u64) -> i64 {
     if !matches!(family, 2 | 10) {
         return -EAFNOSUPPORT;
     }
+    if state(|s| s.cage.net) != 0 {
+        return -101; // ENETUNREACH: กรงนี้ไม่มีเน็ต
+    }
     let datagram = match (kind & 0xF, protocol) {
         (1, 0 | 6) => false,
         (2, 0 | 17) => true,

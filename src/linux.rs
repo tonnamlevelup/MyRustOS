@@ -75,6 +75,8 @@ mod proc;
 use proc::Node;
 #[path = "linux_pty.rs"]
 mod pty;
+#[path = "linux_cage.rs"]
+mod cage;
 
 const PAGE: u64 = 4096;
 const MOST_STACK: u64 = 8 << 20; // stack โตเองได้ถึงเท่านี้ (เท่า Linux)
@@ -161,6 +163,7 @@ enum Object {
     File(Arc<SpinLock<File>>), // Arc: dup() ได้ fd ใหม่ที่ใช้ตำแหน่งอ่านร่วมกัน
     Folder { path: String, at: Arc<SpinLock<Listing>> },
     Null,
+    Map(u8), // /proc/self/uid_map, gid_map, setgroups ที่เปิดไว้เขียน (cage::write_map)
     Zero,
     Random,
     Full, // /dev/full: เขียนแล้ว "ดิสก์เต็ม" เสมอ
@@ -263,7 +266,7 @@ impl Sender {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Thread {
     id: u32,
     blocked: u64, // signal ที่ขอพักไว้ก่อน (บิตที่ n-1)
@@ -271,6 +274,8 @@ struct Thread {
     before_suspend: Option<u64>,
     alt: (u64, u64),  // stack สำรองสำหรับรับ signal (sigaltstack): ที่อยู่, ขนาด
     fault: u64,       // ที่อยู่ที่ทำให้เกิด SIGSEGV ล่าสุด
+    filter: Option<Arc<cage::Filter>>, // seccomp: ถามตัวกรองนี้ก่อนทำทุก system call
+    trap: Option<(u32, u32, u64)>,     // ตัวกรองส่งเรื่องให้โปรแกรมตัดสิน (SIGSYS): ค่าที่แนบ, เลขคำสั่ง, ที่อยู่
 }
 
 // นาฬิกาปลุกที่ใกล้ที่สุดของทุกโปรแกรม (tick) desktop ดูตัวเลขนี้ทุกรอบโดยไม่ต้องถือกุญแจ
@@ -286,7 +291,9 @@ struct State {
     session: u32,  // กลุ่มของกลุ่มงาน (setsid): หนึ่ง session ใช้เทอร์มินัลเดียวกัน
     pty: Option<Arc<pty::Pty>>, // เทอร์มินัลประจำที่ไม่ใช่หน้าต่างของเรา
     cwd: String,    // path ทั้งหมดในนี้เป็นแบบภายใน: นับจากรากจริง ไม่มี / นำหน้า
-    root: Arc<str>, // รากที่โปรแกรมเห็น ("" = รากจริง, "debian" = อยู่ในห้องนั้น ออกไม่ได้)
+    root: Arc<str>, // รากที่โปรแกรมเห็น ("" = รากจริง, "debian" = อยู่ในห้องนั้น ออกไม่ได้, cage::VOID = ไม่มีอะไรเลย)
+    fs: u32,        // โปรแกรมที่เลขนี้เท่ากันใช้ราก/โฟลเดอร์ปัจจุบัน/umask ชุดเดียวกัน (CLONE_FS)
+    cage: cage::Cage,
     ids: Ids,
     line: Arc<[u8]>, // argv คั่นด้วย \0 (/proc/PID/cmdline)
     exe: String,
@@ -362,7 +369,7 @@ fn thread<R>(f: impl FnOnce(&mut Thread) -> R) -> R {
     let id = tasks::current_id();
     state(|s| {
         let i = s.threads.iter().position(|t| t.id == id).unwrap_or_else(|| {
-            s.threads.push(Thread { id, blocked: 0, pending: 0, before_suspend: None, alt: (0, 0), fault: 0 });
+            s.threads.push(Thread { id, ..Thread::default() });
             s.threads.len() - 1
         });
         f(&mut s.threads[i])
@@ -655,10 +662,19 @@ fn finish(pid: u32, status: u32) {
             }
             None => false,
         };
-        // ลูกของเรา: ที่จบแล้วไม่มีใครมาอ่านสถานะอีก ที่ยังทำอยู่กลายเป็นไม่มีแม่
-        all.retain(|s| !(s.parent == pid && s.ended.is_some()) && (keep || s.pid != pid));
+        // เราเป็นหมายเลข 1 ของกรง: ทุกคนข้างในจบตาม
+        if let Some(closing) = cage::closing(&all[i].cage, pid) {
+            for s in all.iter_mut().filter(|s| s.pid != pid && s.ended.is_none() && closing.sees(&s.cage)) {
+                post(s, SIGKILL, Sender::KERNEL);
+                orphans.push(s.pid);
+            }
+        }
+        // ลูกของเรา: ที่จบแล้วไม่มีใครมาอ่านสถานะอีก ที่ยังทำอยู่กลายเป็นไม่มีแม่ (ในกรง: ไปอยู่กับหมายเลข 1)
+        let stays = |s: &State| !(s.parent == pid && s.ended.is_some()) && (keep || s.pid != pid);
+        all.iter().filter(|s| !stays(s)).for_each(|s| cage::forget(&s.cage, s.pid));
+        all.retain(stays);
         for s in all.iter_mut().filter(|s| s.parent == pid) {
-            s.parent = 0;
+            s.parent = Some(cage::step_parent(&s.cage)).filter(|&p| p != s.pid).unwrap_or(0);
             if s.death_signal != 0 && post(s, s.death_signal, Sender::KERNEL) {
                 orphans.push(s.pid);
             }
@@ -727,9 +743,10 @@ const SIGINT: u32 = 2;
 const SIGKILL: u32 = 9;
 const SIGSEGV: u32 = 11;
 const SIGBUS: u32 = 7;
+const SIGSYS: u32 = 31;
 const SIGCHLD: u32 = 17;
 
-fn bit(signal: u32) -> u64 {
+const fn bit(signal: u32) -> u64 {
     1 << (signal - 1)
 }
 
@@ -762,7 +779,7 @@ fn kill(target: i32, signal: u32) -> i64 {
         return -EINVAL;
     }
     let me = tasks::current_process();
-    let (group, terminal) = state(|s| (s.group, s.terminal));
+    let (group, terminal, cage) = state(|s| (s.group, s.terminal, s.cage.clone()));
     let uid = tasks::cred().uid;
     let mut found = false;
     let mut stop = Vec::new();
@@ -772,7 +789,7 @@ fn kill(target: i32, signal: u32) -> i64 {
             0 => s.group == group,
             -1 => s.terminal == terminal && s.pid != me,
             _ => s.group == target.unsigned_abs(),
-        };
+        } && cage.sees(&s.cage);
         if hit && s.ended.is_some() {
             found |= target > 0 && (uid == 0 || s.ids.user[0] == uid); // จบแล้วแต่แม่ยังไม่มารับผล: ยังนับว่ามีตัวตน
         } else if hit && (uid == 0 || tasks::owner(s.pid) == Some(uid)) {
@@ -911,7 +928,9 @@ fn deliver(context: &mut Context, number: u64) {
             if ready == 0 {
                 return None;
             }
-            let signal = ready.trailing_zeros() + 1;
+            // ที่เกิดจากคำสั่งของ thread นี้เองต้องไปก่อน (รีจิสเตอร์ยังเป็นของตอนนั้น)
+            const OWN: u64 = bit(4) | bit(5) | bit(SIGBUS) | bit(8) | bit(SIGSEGV) | bit(SIGSYS);
+            let signal = if ready & OWN != 0 { ready & OWN } else { ready }.trailing_zeros() + 1;
             if t.pending & bit(signal) != 0 { t.pending &= !bit(signal) } else { s.pending &= !bit(signal) }
             let action = s.actions[signal as usize];
             let before = t.before_suspend.take();
@@ -955,7 +974,15 @@ fn deliver(context: &mut Context, number: u64) {
     b[..8].copy_from_slice(&action.restorer.to_le_bytes());
     b[48..48 + 144].copy_from_slice(&words(&registers));
     b[304..312].copy_from_slice(&mask.to_le_bytes());
+    let sender = Sender { pid: cage::shown(sender.pid), ..sender };
     b[432..560].copy_from_slice(&sender.info(signal));
+    if let Some((data, call, at)) = thread(|t| if signal == SIGSYS { t.trap.take() } else { None }) {
+        b[436..440].copy_from_slice(&data.to_le_bytes()); // si_errno = ค่าที่ตัวกรองแนบมา
+        b[440..444].copy_from_slice(&1u32.to_le_bytes()); // SYS_SECCOMP
+        b[448..456].copy_from_slice(&at.to_le_bytes());
+        b[456..460].copy_from_slice(&call.to_le_bytes());
+        b[460..464].copy_from_slice(&0xC000_003Eu32.to_le_bytes());
+    }
     if matches!(signal, SIGSEGV | SIGBUS) {
         b[440..444].copy_from_slice(&1u32.to_le_bytes()); // si_code
         b[448..456].copy_from_slice(&fault.to_le_bytes()); // si_addr
@@ -1082,13 +1109,13 @@ fn signal_mask(how: u64, new: u64, old: u64) -> i64 {
 // ธงของ clone
 const SHARE_MEMORY: u64 = 0x100; // CLONE_VM
 const WAIT_FOR_EXEC: u64 = 0x4000; // CLONE_VFORK
-const NAMESPACES: u64 = 0x7E02_0000; // ห้องแยก: ไม่มี ต้องตอบว่าทำไม่ได้ ห้ามแกล้งว่าแยกแล้ว
 
 // ids = ที่อยู่ที่ให้เขียนหมายเลขลูก: (ในแม่ CLONE_PARENT_SETTID / pidfd, ในลูก CLONE_CHILD_SETTID)
 fn fork(context: &Context, flags: u64, stack: u64, ids: (u64, u64), tls: Option<u64>) -> i64 {
-    if flags & NAMESPACES != 0 {
-        return -EPERM;
-    }
+    let (cage, caged) = match cage::for_child(flags) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
     tasks::reap(); // คืนหน่วยความจำของลูกที่จบไปแล้วก่อน
     sweep();
     let Some(space) = tasks::current_space() else { return -ENOMEM };
@@ -1102,25 +1129,30 @@ fn fork(context: &Context, flags: u64, stack: u64, ids: (u64, u64), tls: Option<
     if stack != 0 {
         child.frame.rsp = stack;
     }
-    let (mask, alt) = thread(|t| (t.blocked, t.alt));
+    let (mask, alt, filter) = thread(|t| (t.blocked, t.alt, t.filter.clone()));
     let mut new = state(|s| s.clone());
     let pid = tasks::reserve_id();
+    let own_name = cage::name(&cage, pid); // หมายเลขที่ลูกเห็นตัวเอง
     // libc จำหมายเลขของตัวเองไว้ในหน่วยความจำ: ต้องเปลี่ยนในสำเนาของลูกก่อนที่มันจะเริ่มทำ
     if flags & 0x100_0000 != 0 && in_user(ids.1, 4) {
-        let _ = copy.write(ids.1, &pid.to_le_bytes(), 0);
+        let _ = copy.write(ids.1, &own_name.to_le_bytes(), 0);
     }
-    if flags & 0x10_0000 != 0 && put(ids.0, &pid.to_le_bytes()) < 0 {
+    if flags & 0x10_0000 != 0 && put(ids.0, &cage::shown(pid).to_le_bytes()) < 0 {
         return -EFAULT;
     }
     // ถือตาราง STATES ไว้จนลงทะเบียนลูกเสร็จ: ลูกอาจเริ่มทำงานบนคอร์อื่นทันที แล้วต้องหาข้อมูลตัวเองเจอ
     let mut all = STATES.lock();
-    match tasks::spawn_process(pid, child, copy, tls.unwrap_or_else(tasks::fs_base)) {
+    match tasks::spawn_process(pid, child, copy, tls.unwrap_or_else(tasks::fs_base), caged) {
         Ok(()) => {
             new.parent = new.pid;
             new.pid = pid;
+            new.cage = cage;
+            if flags & 0x200 == 0 {
+                new.fs = pid; // ไม่ได้ขอ CLONE_FS: มีราก/โฟลเดอร์ปัจจุบันของตัวเอง
+            }
             new.pending = 0;
             // ลูกมี thread เดียว = สำเนาของคนที่เรียก fork
-            new.threads = alloc::vec![Thread { id: pid, blocked: mask, pending: 0, before_suspend: None, alt: if share { (0, 0) } else { alt }, fault: 0 }];
+            new.threads = alloc::vec![Thread { id: pid, blocked: mask, alt: if share { (0, 0) } else { alt }, filter, ..Thread::default() }];
             new.killed = None;
             new.alarm = (0, 0);
             (new.children_time, new.time, new.death_signal) = (0, 0, 0);
@@ -1129,6 +1161,7 @@ fn fork(context: &Context, flags: u64, stack: u64, ids: (u64, u64), tls: Option<
         }
         Err(why) => {
             drop(all);
+            cage::forget(&cage, pid);
             close_all(core::mem::take(&mut new.fds));
             return match why {
                 tasks::ThreadError::Full => -EAGAIN,
@@ -1161,6 +1194,7 @@ fn new_thread(context: &Context, flags: u64, stack: u64, parent_id: u64, child_i
         return -EINVAL;
     }
     vm::room_for_task(tasks::USER_STACK);
+    let (cage, filter) = (state(|s| s.cage.clone()), thread(|t| t.filter.clone())); // ลูกได้กรงและตัวกรองเดียวกัน
     let mut child = *context;
     child.frame.rax = 0;
     child.frame.rsp = stack;
@@ -1168,10 +1202,10 @@ fn new_thread(context: &Context, flags: u64, stack: u64, parent_id: u64, child_i
     let blocked = thread(|t| t.blocked);
     let pid = tasks::current_process();
     let mut all = STATES.lock(); // ถือไว้จนลงทะเบียนเสร็จ (เหตุผลเดียวกับ fork)
-    match tasks::clone_thread(child, tls, clear, ids) {
+    match tasks::clone_thread(child, tls, clear, ids, |id| cage::name(&cage, id)) {
         Ok(id) => {
             if let Some(s) = all.iter_mut().find(|s| s.pid == pid) {
-                s.threads.push(Thread { id, blocked, pending: 0, before_suspend: None, alt: (0, 0), fault: 0 });
+                s.threads.push(Thread { id, blocked, filter, ..Thread::default() });
             }
             id as i64
         }
@@ -1184,8 +1218,12 @@ fn new_thread(context: &Context, flags: u64, stack: u64, parent_id: u64, child_i
 fn leave_thread(status: u32) -> ! {
     let id = tasks::current_id();
     if tasks::thread_count() > 1 {
-        state(|s| s.threads.retain(|t| t.id != id));
+        let cage = state(|s| {
+            s.threads.retain(|t| t.id != id);
+            s.cage.clone()
+        });
         if id != tasks::current_process() {
+            cage::forget(&cage, id);
             tasks::end_thread();
         }
         // thread แรกถือ pid และผลของทั้งโปรแกรมอยู่: บอกคนที่รอว่าจบแล้ว แต่ตัวงานรอจนตัวอื่นจบหมด
@@ -1212,6 +1250,7 @@ enum Which {
 
 struct Finished {
     pid: u32,
+    shown: u32, // หมายเลขที่แม่เห็น
     status: u32,
     time: u64, // เวลา CPU ที่ใช้ไปทั้งหมด (นาโนวินาที)
 }
@@ -1219,6 +1258,7 @@ struct Finished {
 // รอลูกตัวไหนก็ได้ในกลุ่มที่บอกให้จบ no_wait = ยังไม่มีใครจบก็กลับเลย (None), keep = แค่ดู ยังไม่เก็บศพ
 fn wait_child(which: Which, no_wait: bool, keep: bool) -> Result<Option<Finished>, i64> {
     let me = tasks::current_process();
+    let mine = state(|s| s.cage.clone());
     loop {
         let seen = tasks::event_count();
         sweep();
@@ -1239,12 +1279,14 @@ fn wait_child(which: Which, no_wait: bool, keep: bool) -> Result<Option<Finished
                 }
             }
             if let Some(i) = done {
-                let found = Finished { pid: all[i].pid, status: all[i].ended.unwrap_or(0), time: all[i].time + all[i].children_time };
+                let shown = if mine.pids.is_none() { all[i].pid } else { cage::shown_by(&mine, all[i].pid) };
+                let found = Finished { pid: all[i].pid, shown, status: all[i].ended.unwrap_or(0), time: all[i].time + all[i].children_time };
                 if keep {
                     return Ok(Some(found));
                 }
                 let gone = all.swap_remove(i);
                 drop(all);
+                cage::forget(&gone.cage, found.pid);
                 drop(gone);
                 state(|s| s.children_time += found.time);
                 tasks::clear_away(found.pid);
@@ -1273,7 +1315,7 @@ fn wait4(target: i32, status: u64, options: u64, usage: u64) -> i64 {
             if status != 0 && put(status, &d.status.to_le_bytes()) < 0 || usage != 0 && put(usage, &more::usage_bytes(d.time)) < 0 {
                 return -EFAULT;
             }
-            d.pid as i64
+            d.shown as i64
         }
         Ok(None) => 0, // WNOHANG
         Err(e) => e,
@@ -1372,6 +1414,9 @@ fn exec(path: u64, argv: u64, envp: u64) -> Result<(u64, u64, u64), i64> {
     let closed = state(|s| {
         s.exe = path.clone();
         s.line = Arc::from(line);
+        if s.ids.user[1] != 0 {
+            s.cage.caps = 0; // สิทธิ์พิเศษไม่ติดไปกับโปรแกรมใหม่
+        }
         (s.brk_start, s.brk) = (image.brk, image.brk);
         s.threads.iter_mut().for_each(|t| t.alt = (0, 0));
         // ฟังก์ชันรับ signal อยู่ในโปรแกรมเก่า ใช้ไม่ได้แล้ว (ที่สั่งไม่สนใจไว้ยังไม่สนใจต่อ)
@@ -1419,7 +1464,8 @@ fn narrow(number: u64, mut values: [u64; 6]) -> [u64; 6] {
         264 | 275 | 326 => (0b101, 0),
         265 | 316 => (0b101, 0b1_0000),
         266 => (0b10, 0),
-        283 | 290 => (0, 0b11),
+        283 | 290 | 317 => (0, 0b11),
+        272 => (0, 0b1),
         293 | 319 => (0, 0b10),
         _ => (0, 0),
     };
@@ -1458,6 +1504,38 @@ pub fn system_call(context: &mut Context) {
     if traced && option_env!("MYOS_CALLS").is_none() {
         serial_println!("[{} {}] {}({:x}, {:x}, {:x}, {:x}, {:x})", crate::pic::ticks(), tasks::current_id(), number, a, b, c, d, e);
     }
+    let caged = tasks::caged();
+    let raw = [a, b, c, d, e, f.r9];
+    let args = if !caged { raw } else {
+        match cage::check(number, raw, f.rip) {
+            cage::Verdict::Go(args) => args,
+            cage::Verdict::Answer(result) => {
+                context.frame.rax = result as u64;
+                deliver(context, number);
+                return;
+            }
+            cage::Verdict::Trap(data) => {
+                // โปรแกรมมีฟังก์ชันรับเรื่องนี้เอง (เช่น ส่งต่อให้ตัวแม่เปิดไฟล์ให้) ไม่มี = จบ
+                let rip = context.frame.rip;
+                context.frame.rax = number;
+                let ready = state(|s| s.actions[SIGSYS as usize].handler > 1) && thread(|t| {
+                    let free = t.blocked & bit(SIGSYS) == 0;
+                    if free {
+                        t.trap = Some((data, number as u32, rip));
+                        t.pending |= bit(SIGSYS);
+                    }
+                    free
+                });
+                if !ready {
+                    leave(SIGSYS);
+                }
+                deliver(context, u64::MAX);
+                return;
+            }
+            cage::Verdict::Kill => leave(SIGSYS),
+        }
+    };
+    let [a, b, c, d, e, sixth] = args;
     let result = match number {
         15 => {
             signal_return(context);
@@ -1474,10 +1552,11 @@ pub fn system_call(context: &mut Context) {
             Err(e) => e,
         },
         _ => {
-            let [a, b, c, d, e, f] = narrow(number, [a, b, c, d, e, f.r9]);
+            let [a, b, c, d, e, f] = narrow(number, [a, b, c, d, e, sixth]);
             handle(number, a, b, c, d, e, f)
         }
     };
+    let result = if caged { cage::after(number, result) } else { result };
     if traced {
         trace_after(number, [a, b, c, d, e], result);
     }
@@ -1770,6 +1849,8 @@ pub fn prepare(elf: &[u8], path: &str, cwd: &str, line: &str) -> Result<(Arc<Spa
         pty: None,
         cwd: String::from(cwd),
         root,
+        fs: pid,
+        cage: cage::Cage::default(),
         ids: Ids::of(cred.uid, cred.gid),
         line: Arc::from(words.iter().flat_map(|a| [a.as_bytes(), b"\0"].concat()).collect::<Vec<u8>>()),
         exe,
@@ -1778,7 +1859,7 @@ pub fn prepare(elf: &[u8], path: &str, cwd: &str, line: &str) -> Result<(Arc<Spa
         fds: alloc::vec![terminal(), terminal(), terminal()],
         umask: 0o022,
         actions: alloc::vec![Action::default(); 65],
-        threads: alloc::vec![Thread { id: pid, blocked: 0, pending: 0, before_suspend: None, alt: (0, 0), fault: 0 }],
+        threads: alloc::vec![Thread { id: pid, ..Thread::default() }],
         pending: 0,
         killed: None,
         alarm: (0, 0),
@@ -1847,6 +1928,17 @@ fn path_of(folder: u64, name: &str) -> Result<String, i64> {
         }
     };
     let (root, cwd) = state(|s| (s.root.clone(), if from.is_none() { s.cwd.clone() } else { String::new() }));
+    if &*root == cage::VOID {
+        // รากว่าง: ไม่มีอะไรเลยนอกจากรากเอง และสิ่งที่อยู่ใต้โฟลเดอร์ที่เปิดค้างไว้ก่อนเข้ากรง (ปีนขึ้นไปไม่ได้)
+        let Some(from) = from else {
+            return if fs::resolve("", name).is_empty() { Ok(String::from(cage::VOID)) } else { Err(-ENOENT) };
+        };
+        let path = fs::resolve(&from, name);
+        if path != from && !path.starts_with(&format!("{}/", from)) {
+            return Err(-ENOENT);
+        }
+        return Ok(proc::through(&path).unwrap_or(path));
+    }
     let path = fs::resolve(seen(&root, &from.unwrap_or(cwd)), name);
     // /dev/shm (หน่วยความจำร่วมแบบ POSIX: shm_open, sem_open) = โฟลเดอร์ธรรมดาที่ทุกคนใช้ได้ แล้ว mmap แบบ MAP_SHARED
     match path.strip_prefix("dev/shm") {
@@ -1869,7 +1961,7 @@ fn path_of(folder: u64, name: &str) -> Result<String, i64> {
 // path ที่โปรแกรมเห็น (ไม่มี / นำหน้า) → path จริง
 fn rooted(root: &str, path: &str) -> String {
     match path {
-        path if root.is_empty() || fs::is_shared(path) => String::from(path),
+        path if root.is_empty() || root != cage::VOID && fs::is_shared(path) => String::from(path),
         "" => String::from(root),
         path => format!("{}/{}", root, path),
     }
@@ -1950,6 +2042,7 @@ fn open(folder: u64, name: u64, flags: u64, mode: u64) -> i64 {
             Some(Node::Thing(Object::Terminal(0))) => return -ENXIO, // ไม่มีเทอร์มินัลประจำ
             Some(Node::Thing(object)) => return add_fd(object, flags, 0),
             Some(Node::Folder(_)) => made_up = true,
+            Some(Node::Text(_)) if writable && proc::own_map(&path).is_some() => return add_fd(Object::Map(proc::own_map(&path).unwrap_or(0)), flags, 0),
             // เขียนได้แค่ค่าที่เราไม่ได้ใช้ (บอกตรง ๆ ว่าไม่ได้สำหรับที่เหลือ)
             Some(Node::Text(_)) if writable => return if path.ends_with("/oom_score_adj") || path.ends_with("/comm") { add_fd(Object::Null, flags, 0) } else { -EACCES },
             Some(Node::Text(t)) => text = Some(t),
@@ -2150,6 +2243,7 @@ fn read_bytes(fd: u64, object: Object, out: &mut [u8], at: Option<u64>) -> i64 {
         }
         Object::Folder { .. } => -EISDIR,
         Object::Null => 0,
+        Object::Map(_) => -EINVAL,
         Object::Zero | Object::Full => {
             out.fill(0);
             out.len() as i64
@@ -2252,6 +2346,7 @@ fn write_bytes(fd: u64, object: &Object, bytes: &[u8], at: Option<u64>) -> i64 {
             }
         }
         Object::Null | Object::Zero | Object::Random => bytes.len() as i64,
+        Object::Map(which) => cage::write_map(*which, bytes),
         Object::Full => -28, // ENOSPC
         Object::Socket(s) => {
             let data = bytes[..bytes.len().min(1 << 20)].to_vec();
@@ -2427,6 +2522,9 @@ fn stat_path(path: &str, follow: bool) -> Result<Stat, i64> {
     let now = crate::tls::unix_now() as u32;
     let (uid, gid) = if path.starts_with("proc/") { proc::owner_of(path) } else { (0, 0) };
     let other = |mode, size| Ok(Stat { mode, size, uid, gid, inode: inode(path), links: 1, room: size, times: [now; 3], device: 0 });
+    if path == cage::VOID {
+        return other(0o040555, 0);
+    }
     match proc::node(path) {
         None => {}
         Some(Node::Text(text)) => return other(0o100444, text.len() as u64),
@@ -2488,6 +2586,7 @@ fn stat_object(object: Object) -> Result<Stat, i64> {
         Object::PipeRead(p) | Object::PipeWrite(p) | Object::PipeBoth(p) => Stat { inode: Arc::as_ptr(&p) as u64 >> 4, ..own(0o010600, 0, "") },
         Object::Socket(s) => Stat { inode: Arc::as_ptr(&s) as u64 >> 4, ..own(0o140777, 0, "") },
         Object::Unix(s) => Stat { inode: Arc::as_ptr(&s) as u64 >> 4, ..own(0o140777, 0, "") },
+        Object::Map(_) => own(0o100644, 0, "proc/self/uid_map"),
         Object::Event(_) | Object::Epoll(_) | Object::Timer(_) | Object::Signals(_) | Object::Process(_) => own(0o600, 0, "anon"),
     })
 }
@@ -3338,7 +3437,11 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
         452 if d & 0x1000 != 0 && text_at(b).is_ok_and(|t| t.is_empty()) => handle(91, a, c, 0, 0, 0, 0),
         452 => path(a, b, &|p| simple(FS.lock().chmod(p, c as u16 & 0o7777))), // fchmodat2
         260 => path(a, b, &|p| change_owner(p, c, d)),
-        95 => state(|s| core::mem::replace(&mut s.umask, a as u16 & 0o777)) as i64,
+        95 => {
+            let old = state(|s| s.umask);
+            share(|s| s.umask = a as u16 & 0o777);
+            old as i64
+        }
         96 => {
             let (s, n) = clock(0).unwrap_or((0, 0));
             if a == 0 { 0 } else { put(a, &words(&[s, n / 1000])) }
@@ -3455,6 +3558,10 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
 }
 
 fn change_folder(path: &str) -> i64 {
+    if path == cage::VOID {
+        share(|s| s.cwd = String::from(cage::VOID));
+        return 0;
+    }
     let mut path = settle(String::from(path));
     while let Some(Node::Link(_, Some(to))) = proc::node(&path) {
         path = to;
@@ -3474,8 +3581,17 @@ fn change_folder(path: &str) -> i64 {
     }
     let real = fs.real(path, true).into_owned();
     drop(fs);
-    state(|s| s.cwd = real);
+    share(|s| s.cwd = real.clone());
     0
+}
+
+// เปลี่ยนราก/โฟลเดอร์ปัจจุบัน/umask ของโปรแกรมนี้ และของตัวที่ใช้ชุดเดียวกัน (CLONE_FS) คืน pid ที่เปลี่ยน
+fn share(change: impl Fn(&mut State)) -> Vec<u32> {
+    let group = state(|s| s.fs);
+    STATES.lock().iter_mut().filter(|s| s.fs == group).map(|s| {
+        change(s);
+        s.pid
+    }).collect()
 }
 
 fn make_folder(path: &str, mode: u64) -> i64 {
