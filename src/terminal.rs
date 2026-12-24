@@ -267,6 +267,7 @@ pub struct Terminal {
     pub files_changed: bool,   // มีการแก้ไฟล์ ให้ desktop วาดแอป Files ใหม่
     pub request: Option<Request>,
     jobs: Vec<(u32, String)>,  // งานเบื้องหลังที่สั่งจาก terminal นี้: (pid, คำสั่ง)
+    then: Option<(u32, String, crate::users::Cred)>, // งานนี้เสร็จแล้วรันบรรทัดนี้ในห้อง Debian ในนามคนที่สั่ง (debian get)
     select: Option<((usize, usize), (usize, usize))>, // ลากเมาส์เลือกข้อความบนจอ: (จุดเริ่ม, จุดปลาย) แบบ (แถวนับแต่เปิดหน้าต่าง, ช่อง) เลื่อนจอแล้วยังชี้ที่เดิม
     cwd: String,               // โฟลเดอร์ปัจจุบัน (path เต็ม "" = ราก) แต่ละ terminal มีของตัวเอง แบบ shell ของ Unix
     escape: String,          // รหัสควบคุม VT100 ที่ยังมาไม่ครบ (ขึ้นต้นด้วย ESC)
@@ -314,6 +315,7 @@ impl Terminal {
             files_changed: false,
             request: None,
             jobs: Vec::new(),
+            then: None,
             select: None,
             foreground: None,
             escape: String::new(),
@@ -399,6 +401,11 @@ impl Terminal {
                 Outcome::Running => i += 1,
                 outcome => {
                     let (_, command) = self.jobs.remove(i);
+                    if self.then.as_ref().is_some_and(|t| t.0 == pid) {
+                        printed = true;
+                        self.after_prepare(outcome);
+                        continue;
+                    }
                     let (text, color) = match outcome {
                         Outcome::Ended { exit: Exit::Finished, result, .. } => {
                             (alloc::format!("[{}] Done     {}: {}", pid, command, result.unwrap_or_default()), Color::Green)
@@ -748,7 +755,7 @@ impl Terminal {
         let (first, rest) = args.split_once(' ').unwrap_or((args, ""));
         let root = tasks::cred().is_root();
         match first {
-            "install" | "remove" if !root => self.error(&alloc::format!("debian {}: only the administrator can (use sudo)", first)),
+            "install" | "remove" | "get" if !root => self.error(&alloc::format!("debian {}: only the administrator can (use sudo)", first)),
             "install" => {
                 let source = if rest.is_empty() || rest.contains("://") { String::from(rest) } else { self.path(rest) };
                 if source.is_empty() {
@@ -756,10 +763,41 @@ impl Terminal {
                 }
                 self.start_job(&alloc::format!("debian {}", args), move || crate::debian::install(&source).unwrap_or_else(|e| alloc::format!("Debian was not installed: {}", e)));
             }
+            // debian get NAME: ทุกอย่างในคำสั่งเดียว (สร้างห้องถ้ายังไม่มี, เพิ่มคลังของผู้ผลิต, ติดตั้ง) ปุ่ม Install ใน App Store ใช้ตัวนี้
+            "get" if !crate::debian::is_package(rest) => self.error("usage: sudo debian get PACKAGE   e.g. sudo debian get brave-browser"),
+            "get" => {
+                if !crate::debian::is_installed() {
+                    let _ = writeln!(self, "First Debian itself, from its makers (about 30 MB)...");
+                }
+                let package = String::from(rest);
+                self.start_job(&alloc::format!("debian {}", args), move || crate::debian::prepare(&package).unwrap_or_else(|e| alloc::format!("!{}", e)));
+                if let Some((pid, _)) = self.jobs.last() {
+                    self.then = Some((*pid, crate::debian::get_line(rest), tasks::cred()));
+                }
+            }
             "remove" if rest != "--yes" => self.error("this deletes Debian and every program installed in it (your files in /home stay): sudo debian remove --yes"),
             "remove" => self.start_job("debian remove", || crate::debian::remove().unwrap_or_else(|e| e)),
             _ => self.in_debian(args),
         }
+    }
+
+    // เตรียมเสร็จแล้ว: ติดตั้งต่อในหน้าต่างนี้ (ผู้ใช้อนุญาตด้วย sudo ตอนสั่งแล้ว)
+    fn after_prepare(&mut self, outcome: Outcome) {
+        let Some((_, line, cred)) = self.then.take() else { return };
+        let result = match outcome {
+            Outcome::Ended { exit: Exit::Finished, result, .. } => result.unwrap_or_default(),
+            _ => String::from("!it was stopped"),
+        };
+        if let Some(why) = result.strip_prefix('!') {
+            self.notify(&alloc::format!("Nothing was installed: {}", why), Color::Red);
+            return;
+        }
+        if self.foreground.is_some() {
+            self.notify("Ready to install, but this window is busy: run the same command again", Color::Yellow);
+            return;
+        }
+        let _who = tasks::AsUser::new(cred);
+        self.in_debian(&line);
     }
 
     // รันบรรทัดนี้ในห้อง Debian ("" = เปิด bash)

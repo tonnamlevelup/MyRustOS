@@ -45,6 +45,26 @@ pub struct AppInfo {
     sha256: String,
 }
 
+impl AppInfo {
+    // โปรแกรม Linux ในรายการแนะนำ: ไม่ได้อยู่ในคลังของเรา ติดตั้งด้วย apt จากผู้ผลิต
+    pub fn from_offer(o: &crate::linux_apps::Offer) -> AppInfo {
+        AppInfo {
+            id: format!("{}{}", crate::appstore::DEBIAN, o.package),
+            name: String::from(o.name),
+            about: String::from(o.about),
+            by: String::from(o.by),
+            version: String::from("Linux"),
+            color: o.color,
+            accent: o.color,
+            size: 0,
+            tools: false,
+            art: alloc::vec![b'.'; 256],
+            file: String::new(),
+            sha256: String::new(),
+        }
+    }
+}
+
 // ---------- รูปแบบข้อความ ----------
 
 // ชื่อที่จะกลายเป็นชื่อไฟล์: ตัวเล็ก ตัวเลข ขีด เท่านั้น (กัน "../" หนีออกนอกโฟลเดอร์)

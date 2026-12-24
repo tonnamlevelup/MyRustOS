@@ -364,6 +364,7 @@ pub fn set_app(id: u32, app: &str) {
     let last = app.rsplit('.').next().unwrap_or("");
     let mut letters = last.chars().filter(|c| !c.is_control()).take(24);
     let name: String = letters.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default() + &letters.collect::<String>();
+    let name = crate::linux_apps::name_of(app).unwrap_or(name); // ติดตั้งไว้: ใช้ชื่อเต็มของมัน (เช่น "Brave Web Browser")
     with(id, |s| (s.app, s.menus_changed) = (name, true));
 }
 

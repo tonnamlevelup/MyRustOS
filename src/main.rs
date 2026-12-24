@@ -70,6 +70,7 @@ mod http;
 mod interrupts;
 mod keyboard;
 mod linux;
+mod linux_apps;
 mod mem;
 mod mouse;
 mod net;

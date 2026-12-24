@@ -54,8 +54,8 @@ pub fn init() {
 
 // วาดไอคอนกลางกรอบ size x size (ขนาดที่มีใกล้ที่สุดที่ไม่ล้น) คืน false = ตัวอักษรนี้ไม่ใช่ไอคอนภาพ
 pub fn draw(c: &mut Canvas, x: i32, y: i32, size: i32, letter: char) -> bool {
-    if let Some(p) = program_picture(letter) {
-        c.draw_rgba_scaled(x, y, size, PROGRAM, p);
+    if let Some((side, p)) = program_picture(letter, size) {
+        c.draw_rgba_scaled(x, y, size, side, p);
         return true;
     }
     let which = SIZES.iter().rposition(|&s| s as i32 <= size).unwrap_or(0);
@@ -68,7 +68,7 @@ pub fn draw(c: &mut Canvas, x: i32, y: i32, size: i32, letter: char) -> bool {
 
 // ขนาดไหนก็ได้ถึง 88: ย่อจากภาพใหญ่สุด (Dock ขยายไอคอนทีละพิกเซล)
 pub fn draw_scaled(c: &mut Canvas, x: i32, y: i32, size: i32, letter: char) -> bool {
-    if program_picture(letter).is_some() {
+    if program_picture(letter, size).is_some() {
         return draw(c, x, y, size, letter);
     }
     let Some(pixels) = picture(letter, SIZES.len() - 1) else { return false };
@@ -90,15 +90,19 @@ fn picture(letter: char, which: usize) -> Option<&'static [u8]> {
 
 // ---------- ไอคอนของโปรแกรม Linux ----------
 
-// โปรแกรมจาก Debian ที่เปิดหน้าต่าง: แต่ละชื่อได้ที่ของตัวเองใน Dock ไอคอน = อักษรตัวแรกบนสีประจำชื่อ
-// (วาดครั้งเดียวตอนเจอชื่อนี้ครั้งแรก แล้วย่อขยายเหมือนไอคอนภาพ)
+// โปรแกรมจาก Debian: แต่ละชื่อได้ที่ของตัวเองใน Dock ไอคอนจริงของมันมาจาก linux_apps.rs
+// ไม่มีไอคอน (หรือเป็น SVG) = อักษรตัวแรกบนสีประจำชื่อ วาดครั้งเดียวแล้วย่อขยายเหมือนไอคอนภาพ
 const PROGRAM: usize = 44;
 const PROGRAM_FIRST: u32 = 0xF000;
 const PROGRAM_MOST: usize = 128; // ชื่อที่จำได้ (จำตลอดไป) โปรแกรมเกเรตั้งชื่อใหม่ไม่จบ = เกินนี้ใช้ไอคอนรวม
 
+// ภาพโปร่งแสงหนึ่งขนาด: (กี่จุดต่อด้าน, เนื้อ)
+type Picture = (usize, &'static [u8]);
+
 struct Program {
     name: &'static str,
-    picture: &'static [u8],
+    pictures: Vec<Picture>,          // จากใหญ่ไปเล็ก ทีละครึ่ง: ย่อจากขนาดใกล้เคียงแล้วไม่แตก
+    command: Option<&'static str>, // เปิดด้วยคำสั่งนี้ (None = รู้จักแค่จากหน้าต่างที่มันเปิด)
 }
 
 static PROGRAMS: SpinLock<Vec<Program>> = SpinLock::new(Vec::new());
@@ -110,12 +114,82 @@ pub fn program(name: &str) -> Option<u16> {
         return find(&known);
     }
     drop(known); // วาดโดยไม่ถือล็อก: คอร์ที่กำลังวาดจอจะได้ไม่ต้องรอ
-    let picture = letter_picture(name);
+    let pictures = sizes(PROGRAM, letter_picture(name));
     let mut known = PROGRAMS.lock();
     find(&known).or_else(|| {
-        known.push(Program { name: Box::leak(String::from(name).into_boxed_str()), picture: Box::leak(picture.into_boxed_slice()) });
+        known.push(Program { name: Box::leak(String::from(name).into_boxed_str()), pictures, command: None });
         Some((known.len() - 1) as u16)
     })
+}
+
+// โปรแกรมที่ติดตั้งอยู่ (linux_apps.rs): ใส่ไอคอนจริงและคำสั่งเปิดให้ชื่อนี้
+pub fn adopt(name: &str, picture: Option<crate::image::Image>, command: &str) -> Option<u16> {
+    let index = program(name)?;
+    let pictures = picture.map(|image| {
+        // พอดีกรอบ 88 จุด กลางกรอบ แล้วคูณความทึบไว้ก่อน (แบบที่ draw_rgba ต้องการ)
+        const BIG: usize = 88;
+        let mut out = alloc::vec![0u8; BIG * BIG * 4];
+        let (w, h) = (image.width, image.height);
+        let most = w.max(h);
+        for y in 0..BIG {
+            for x in 0..BIG {
+                // เฉลี่ยทุกจุดของภาพเดิมที่ตกในช่องนี้ ถ่วงด้วยความทึบ
+                let range = |v: usize, inset: usize| (v * most / BIG, ((v + 1) * most / BIG).max(v * most / BIG + 1), inset);
+                let ((x0, x1, dx), (y0, y1, dy)) = (range(x, (most - w) / 2), range(y, (most - h) / 2));
+                let (mut sum, mut n) = ([0u32; 4], 0);
+                for sy in y0..y1 {
+                    for sx in x0..x1 {
+                        n += 1;
+                        let (Some(px), Some(py)) = (sx.checked_sub(dx).filter(|v| *v < w), sy.checked_sub(dy).filter(|v| *v < h)) else { continue };
+                        let p = image.pixels[py * w + px];
+                        let a = 255 - (p >> 24); // image.rs เก็บความใส (0 = ทึบ)
+                        for (s, v) in sum.iter_mut().zip([p & 255, p >> 8 & 255, p >> 16 & 255]) {
+                            *s += v * a / 255;
+                        }
+                        sum[3] += a;
+                    }
+                }
+                let at = (y * BIG + x) * 4;
+                for (o, s) in out[at..at + 4].iter_mut().zip(sum) {
+                    *o = (s / n) as u8;
+                }
+            }
+        }
+        sizes(BIG, out)
+    });
+    let mut known = PROGRAMS.lock();
+    let p = known.get_mut(index as usize)?;
+    if let Some(pictures) = pictures.filter(|new| new.first().map(|n| n.1) != p.pictures.first().map(|o| o.1)) {
+        p.pictures = pictures;
+    }
+    if p.command != Some(command) {
+        p.command = Some(Box::leak(String::from(command).into_boxed_str()));
+    }
+    Some(index)
+}
+
+pub fn program_command(index: u16) -> Option<&'static str> {
+    PROGRAMS.lock().get(index as usize).and_then(|p| p.command)
+}
+
+// ภาพนี้กับขนาดครึ่งหนึ่งของมันลงไปเรื่อย ๆ (อยู่ตลอดไป: ไอคอนหนึ่งตัว ~40 KB มีได้ไม่เกิน PROGRAM_MOST ชื่อ)
+fn sizes(side: usize, picture: Vec<u8>) -> Vec<Picture> {
+    let mut out = Vec::new();
+    let (mut side, mut now) = (side, picture);
+    loop {
+        let kept: &'static [u8] = Box::leak(now.into_boxed_slice());
+        out.push((side, kept));
+        if side <= 22 {
+            return out;
+        }
+        let half = side / 2;
+        now = (0..half * half * 4).map(|i| {
+            let (x, y, k) = (i / 4 % half * 2, i / 4 / half * 2, i % 4);
+            let at = |x: usize, y: usize| kept[(y * side + x) * 4 + k] as u32;
+            ((at(x, y) + at(x + 1, y) + at(x, y + 1) + at(x + 1, y + 1) + 2) / 4) as u8
+        }).collect();
+        side = half;
+    }
 }
 
 pub fn program_name(index: u16) -> &'static str {
@@ -126,12 +200,15 @@ pub fn program_look(index: u16) -> (Rgb, char) {
     (Rgb(90, 96, 112), char::from_u32(PROGRAM_FIRST + index as u32).unwrap_or('?'))
 }
 
-fn program_picture(letter: char) -> Option<&'static [u8]> {
+// ขนาดเล็กสุดที่ยังไม่เล็กกว่าที่จะวาด
+fn program_picture(letter: char, size: i32) -> Option<Picture> {
     let index = (letter as u32).wrapping_sub(PROGRAM_FIRST) as usize;
     if index >= PROGRAM_MOST {
         return None;
     }
-    PROGRAMS.lock().get(index).map(|p| p.picture)
+    let known = PROGRAMS.lock();
+    let pictures = &known.get(index)?.pictures;
+    pictures.iter().rev().find(|p| p.0 as i32 >= size).or(pictures.first()).copied()
 }
 
 fn letter_picture(name: &str) -> Vec<u8> {

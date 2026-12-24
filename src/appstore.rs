@@ -38,7 +38,11 @@ const DIM: Tone = Tone(Rgb(150, 154, 168), Rgb(98, 102, 116));
 const ACCENT: Rgb = Rgb(104, 108, 250);
 const BAD: Tone = Tone(Rgb(255, 130, 120), Rgb(200, 40, 30));
 
+// id ของรายการที่มาจากคลังของ Debian/ผู้ผลิต ขึ้นต้นด้วยคำนี้ (linux_apps::OFFERS)
+pub const DEBIAN: &str = "debian:";
+
 pub enum Action {
+    Terminal(String), // ให้ผู้ใช้เห็นและใส่รหัสผ่านเองใน Terminal
     Open(String),
     Remove(String),
     Toast(String),
@@ -88,7 +92,7 @@ impl Store {
     pub fn new(search: &str) -> Store {
         let mut s = Store {
             catalog: Vec::new(),
-            installed: apps::installed(),
+            installed: Self::on_disk(),
             loading: None,
             jobs: Vec::new(),
             status: Ok(String::new()),
@@ -102,6 +106,12 @@ impl Store {
         };
         s.refresh();
         s
+    }
+
+    // แอปของเรา + โปรแกรม Linux ในรายการแนะนำที่ติดตั้งไว้แล้ว
+    fn on_disk() -> Vec<AppInfo> {
+        let linux = crate::linux_apps::OFFERS.iter().filter(|o| o.is_installed()).map(AppInfo::from_offer);
+        apps::installed().into_iter().chain(linux).collect()
     }
 
     pub fn show(&mut self, search: &str) {
@@ -118,7 +128,7 @@ impl Store {
 
     // ไฟล์ในระบบเปลี่ยน (desktop เรียก)
     pub fn files_changed(&mut self) {
-        self.installed = apps::installed();
+        self.installed = Self::on_disk();
         self.clamp_scroll();
     }
 
@@ -164,8 +174,9 @@ impl Store {
             changed = true;
             self.status = match result {
                 Ok(list) => {
-                    self.catalog = list;
-                    Ok(format!("CHECKED JUST NOW - {} APPS - SIGNATURE OK", self.catalog.len()))
+                    let ours = list.len();
+                    self.catalog = list.into_iter().chain(crate::linux_apps::OFFERS.iter().map(AppInfo::from_offer)).collect();
+                    Ok(format!("CHECKED JUST NOW - {} APPS - SIGNATURE OK - {} LINUX APPS FROM THEIR MAKERS", ours, self.catalog.len() - ours))
                 }
                 Err(why) => Err(why),
             };
@@ -181,7 +192,7 @@ impl Store {
             let (id, _) = self.jobs.remove(i);
             let name = self.catalog.iter().find(|a| a.id == id).map_or(id, |a| a.name.clone());
             changed = true;
-            self.installed = apps::installed();
+            self.installed = Self::on_disk();
             match result {
                 Ok(()) => news = Some(format!("{} is installed", name)),
                 Err(why) => self.status = Err(format!("{}: {}", name, why)),
@@ -334,6 +345,9 @@ impl Store {
                 if self.installed_version(&app.id).is_some() {
                     return Some(Action::Open(app.id));
                 }
+                if let Some(o) = crate::linux_apps::OFFERS.iter().find(|o| app.id.strip_prefix(DEBIAN) == Some(o.package)) {
+                    return Some(Action::Terminal(format!("sudo debian get {}", o.apt_name())));
+                }
                 self.install(app);
             }
             Button::Update(i) => {
@@ -344,7 +358,13 @@ impl Store {
                 let id = app(i)?.id;
                 self.menu = if menu.as_ref() == Some(&id) { None } else { Some(id) };
             }
-            Button::Remove(i) => return Some(Action::Remove(app(i)?.id)),
+            Button::Remove(i) => {
+                let id = app(i)?.id;
+                return Some(match crate::linux_apps::OFFERS.iter().find(|o| id.strip_prefix(DEBIAN) == Some(o.package)) {
+                    Some(o) => Action::Terminal(format!("sudo debian apt-get remove {}", o.apt_name())),
+                    None => Action::Remove(id),
+                });
+            }
         }
         None
     }
@@ -395,7 +415,7 @@ impl Store {
                     let app = shown[i];
                     let has = self.installed_version(&app.id).is_some();
                     let busy = self.jobs.iter().any(|(id, _)| *id == app.id);
-                    let label = if busy && !has { String::from("Installing...") } else if has { String::from(if app.tools { "Show commands" } else { "Open" }) } else { format!("Install - {}", size(app.size as u64)) };
+                    let label = if busy && !has { String::from("Installing...") } else if has { String::from(if app.tools { "Show commands" } else { "Open" }) } else if app.size == 0 { String::from("Install") } else { format!("Install - {}", size(app.size as u64)) };
                     button(c, r, &label, !has, busy && !has);
                 }
                 Button::Update(i) => {
@@ -506,9 +526,18 @@ impl Store {
         c.stroke_rect(r, EDGE.now());
         let icon = if self.list { 48 } else { 64 };
         let (ix, iy) = (r.x + 14, r.y + if self.list { 10 } else { 16 });
-        round_rect(c, Rect::new(ix, iy, icon, icon), app.color);
-        let (_, letter) = apps::icon(apps::register(app));
-        if !crate::art::draw(c, ix, iy, icon, letter) {
+        let own = app.id.strip_prefix(DEBIAN).and_then(crate::linux_apps::find); // ติดตั้งแล้ว = มีไอคอนจริง
+        if own.is_none() {
+            round_rect(c, Rect::new(ix, iy, icon, icon), app.color);
+        }
+        let (_, letter) = match own {
+            Some(i) => crate::art::program_look(i),
+            None => apps::icon(apps::register(app)),
+        };
+        if app.id.starts_with(DEBIAN) && own.is_none() {
+            let first: String = app.name.chars().take(1).collect();
+            c.draw_text_scaled(ix + (icon - crate::gfx::text_width_big(&first)) / 2, iy + (icon - 32) / 2, &first, Rgb(255, 255, 255), 2);
+        } else if !crate::art::draw(c, ix, iy, icon, letter) {
             apps::draw_art(c, ix, iy, icon, letter);
         }
 

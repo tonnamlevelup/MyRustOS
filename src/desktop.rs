@@ -124,7 +124,10 @@ impl AppKind {
 
     // เปิดหน้าต่างใหม่จากเมนูได้ไหม: โปรแกรมที่สั่งจาก Terminal ไม่ได้ (ไม่รู้ว่าสั่งด้วยอะไร) รูปกับเพลงต้องมีไฟล์ก่อน
     fn opens_again(self) -> bool {
-        !matches!(self, AppKind::User | AppKind::Linux(_) | AppKind::Viewer | AppKind::Player | AppKind::Video)
+        match self {
+            AppKind::Linux(i) => art::program_command(i).is_some(),
+            _ => !matches!(self, AppKind::User | AppKind::Viewer | AppKind::Player | AppKind::Video),
+        }
     }
 
     // ชนิดของหน้าต่างโปรแกรม Linux ตามชื่อที่มันบอก
@@ -574,6 +577,8 @@ pub struct Desktop {
     login: Option<Login>, // Some = ยังไม่มีใครล็อกอิน: เห็นแค่หน้าล็อกอิน
     user: String,         // ชื่อคนที่ล็อกอินอยู่
     home: String,         // บ้านของเขา (path เต็ม): ไอคอนบน desktop = ของในนี้
+    linux_apps: Vec<(&'static str, u16)>, // โปรแกรมในห้อง Debian ที่เปิดจากเมนูได้ (linux_apps.rs)
+    linux_version: u32,
     apps: Vec<(u16, AppInfo)>,   // แอปที่ผู้ใช้คนนี้ติดตั้งไว้ (อยู่ใน Dock และเมนู)
     launched: Vec<(u32, AppKind)>, // แอปที่เปิดจาก desktop และยังรันอยู่: (pid, แอปไหน)
     windows: Vec<Option<Window>>, // ช่องที่ปิดไปแล้วเป็น None (เอากลับมาใช้ใหม่ได้ เลข slot ของบานอื่นจึงไม่เปลี่ยน)
@@ -658,6 +663,8 @@ impl Desktop {
             user: String::new(),
             home: String::new(),
             apps: Vec::new(),
+            linux_apps: Vec::new(),
+            linux_version: 0,
             launched: Vec::new(),
             told_focus: None,
             pointer_on: None,
@@ -1184,6 +1191,7 @@ impl Desktop {
             }
             AppKind::Settings => self.open_settings(Page::Home),
             AppKind::NetSurf => self.open_browser(None),
+            AppKind::Linux(i) if kind.opens_again() => self.launch_linux(i),
             AppKind::User | AppKind::Linux(_) => self.open_terminal_app(),
             AppKind::Viewer | AppKind::Player | AppKind::Video => self.open(AppKind::Files), // เลือกรูปจาก Files ก่อน
         }
@@ -1206,6 +1214,9 @@ impl Desktop {
 
     // เปิดแอปตามชื่อ ยังไม่ได้ติดตั้ง = พาไปที่ร้านพร้อมค้นชื่อไว้ให้
     fn open_app(&mut self, id: &str) {
+        if let Some(i) = id.strip_prefix(appstore::DEBIAN).and_then(crate::linux_apps::find) {
+            return self.launch_linux(i);
+        }
         match self.apps.iter().find(|(_, a)| a.id == id).map(|(i, _)| *i) {
             Some(i) => self.launch(i),
             // ชุดเครื่องมือไม่มีหน้าต่างของตัวเอง: เปิด Terminal แล้วแสดงรายชื่อคำสั่งให้
@@ -1244,6 +1255,30 @@ impl Desktop {
         self.mark_all();
     }
 
+    // โปรแกรมในห้อง Debian ที่เลือกจากเมนู (ไม่มี Terminal): เตรียมทุกอย่างในงานของมันเอง
+    fn launch_linux(&mut self, index: u16) {
+        let Some(command) = art::program_command(index) else { return };
+        let home = self.home.clone();
+        let started = crate::tasks::spawn(art::program_name(index), true, move || match crate::debian::enter(command, &home) {
+            Ok((elf, path, args, cwd, root)) => {
+                let mut cred = crate::tasks::cred();
+                cred.root = root; // เห็น /debian เป็น / ตั้งแต่คำสั่งแรก
+                crate::tasks::set_cred(cred);
+                crate::process::run(elf, path, cwd, args, (24, 80))
+            }
+            Err(why) => why,
+        });
+        match started {
+            Some(pid) => {
+                self.launched.push((pid, AppKind::Linux(index)));
+                self.show_toast(alloc::format!("Opening {}...", art::program_name(index)));
+            }
+            None => self.show_toast(String::from("Too many tasks running")),
+        }
+        self.start_open = false;
+        self.mark_all();
+    }
+
     // แอปไหนจบแล้ว: คืนทรัพยากรของมัน พังก็บอกผู้ใช้
     fn reap_apps(&mut self) {
         let mut i = 0;
@@ -1268,6 +1303,10 @@ impl Desktop {
         match action {
             Some(appstore::Action::Open(id)) => self.open_app(&id),
             Some(appstore::Action::Toast(text)) => self.show_toast(text),
+            Some(appstore::Action::Terminal(line)) => {
+                let here = crate::fs::join(&self.home, "x");
+                self.run_in_terminal(Some((here, line)));
+            }
             Some(appstore::Action::Remove(id)) => {
                 // ปิดหน้าต่างของมันก่อน แล้วค่อยลบไฟล์
                 for (pid, kind) in self.launched.clone() {
@@ -3554,6 +3593,16 @@ impl Desktop {
             self.mark_all();
         }
         self.reap_apps();
+        if crate::linux_apps::version() != self.linux_version {
+            self.linux_version = crate::linux_apps::version();
+            self.linux_apps = crate::linux_apps::list();
+            for win in self.windows.iter_mut().flatten() {
+                if let App::Store(s) = &mut win.app {
+                    s.files_changed();
+                }
+            }
+            self.mark_all();
+        }
         // งานเบื้องหลังที่จบแล้ว: terminal ที่สั่งงานแจ้งผล, คืน stack ของงานที่จบ
         let mut changed = NO_RECT;
         for win in self.windows.iter_mut().flatten() {
@@ -4353,7 +4402,8 @@ impl Desktop {
     // แอปในเมนู: ที่มากับระบบ + ที่ติดตั้งเพิ่ม (เท่าที่ช่องพอ)
     fn start_items(&self) -> Vec<(&str, MenuAction)> {
         let own = self.apps.iter().map(|(i, a)| (a.name.as_str(), MenuAction::Open(AppKind::App(*i))));
-        START_APPS.iter().copied().chain(own).take(24).collect()
+        let linux = self.linux_apps.iter().map(|(name, i)| (*name, MenuAction::Open(AppKind::Linux(*i))));
+        START_APPS.iter().copied().chain(own).chain(linux).take(24).collect()
     }
 
     fn start_targets(&self) -> Vec<(Rect, StartTarget)> {
@@ -4475,6 +4525,7 @@ impl Desktop {
                 }
                 StartTarget::App(i) => {
                     let (label, action) = items[i];
+                    let label = &*fit_text(label, r.w - 2);
                     draw_icon(c, r.x + (r.w - 44) / 2, r.y + 8, 44, action_icon(action));
                     c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + 58, label, TASKBAR_TEXT.now());
                 }
@@ -4723,6 +4774,7 @@ impl Desktop {
             let entries: Vec<crate::fs::Entry> = fs.list_dir(&self.home).into_iter().filter(|e| !crate::fs::is_hidden(&e.name)).collect();
             (fs.version(), entries)
         }; // ปลดล็อก FS ตรงนี้
+        crate::linux_apps::refresh();
         let installed: Vec<(u16, AppInfo)> = apps::installed().into_iter().filter(|a| !a.tools).map(|a| (apps::register(&a), a)).collect();
         // เนื้อไฟล์เปลี่ยนแต่ชื่อเหมือนเดิมหมด (เช่นกำลังดาวน์โหลด): ไอคอน เมนู และการคลิกที่ค้างอยู่ไม่ต้องยุ่ง
         // วาดใหม่เฉพาะหน้าต่าง Files (ขนาดไฟล์เปลี่ยน) ไม่ใช่ทั้งจอ

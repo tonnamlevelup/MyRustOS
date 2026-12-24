@@ -80,6 +80,38 @@ pub fn install(source: &str) -> Result<String, String> {
     }
 }
 
+// ชื่อแพ็กเกจที่ปลอดภัยจะใส่ในบรรทัดคำสั่ง
+pub fn is_package(name: &str) -> bool {
+    !name.is_empty() && name.len() < 80 && !name.starts_with('-') && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+-.".contains(&b))
+}
+
+// เตรียมก่อนติดตั้งแพ็กเกจนี้: ยังไม่มีห้อง Debian = สร้างให้, ผู้ผลิตมีคลังของตัวเอง (Brave) = เพิ่มคลังกับกุญแจของเขา
+// กุญแจมาจากเว็บของผู้ผลิตผ่าน HTTPS หลังจากนั้น apt ตรวจลายเซ็นของทุกไฟล์ด้วยกุญแจนี้
+pub fn prepare(package: &str) -> Result<String, String> {
+    if !is_installed() {
+        install("")?;
+    }
+    if package == "brave-browser" {
+        const FROM: &str = "https://brave-browser-apt-release.s3.brave.com";
+        let key = format!("{}/usr/share/keyrings/brave-browser-archive-keyring.gpg", ROOT);
+        if !FS.lock().exists(&key) {
+            let answer = crate::http::get(&format!("{}/brave-browser-archive-keyring.gpg", FROM))?;
+            if answer.status != 200 || answer.body.is_empty() || answer.body.len() > 100_000 {
+                return Err(format!("the key of Brave could not be fetched ({} {})", answer.status, answer.reason));
+            }
+            fs::write_any(&key, &answer.body).map_err(text)?;
+        }
+        let list = format!("deb [signed-by=/usr/share/keyrings/brave-browser-archive-keyring.gpg arch=amd64] {}/ stable main\n", FROM);
+        fs::write_any(&format!("{}/etc/apt/sources.list.d/brave-browser-release.list", ROOT), list.as_bytes()).map_err(text)?;
+    }
+    Ok(String::new())
+}
+
+// บรรทัดที่ติดตั้งแพ็กเกจนี้ (รันใน bash ของห้อง) ฟอนต์ไทยไปด้วยเสมอ: ไม่มีแล้วเว็บไทยขึ้นเป็นกล่อง
+pub fn get_line(package: &str) -> String {
+    format!("apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates fonts-tlwg-loma {}", package)
+}
+
 // ค่าในข้อความ JSON แบบง่าย: "ชื่อ":"ค่า" ตัวสุดท้ายหลังคำว่า after
 fn after<'a>(json: &'a str, section: &str, name: &str) -> Option<&'a str> {
     let rest = json.split(section).nth(1)?;
