@@ -1146,6 +1146,7 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> Op
             },
             (Err(e), _) => e,
         },
+        291 if a & !0x80000 != 0 => -EINVAL,
         213 | 291 => add_fd(Object::Epoll(Default::default()), if number == 291 { a & 0x80000 } else { 0 } | 2, 0),
         233 => epoll_control(a, b, c, d),
         232 => epoll_wait(a, b, c, deadline(d as i32 as i64)),
@@ -1154,6 +1155,7 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> Op
             Ok(end) => masked(e, || epoll_wait(a, b, c, end)),
             Err(e) => e,
         },
+        290 if b & !0x80801 != 0 => -EINVAL,
         284 | 290 => {
             let flags = if number == 290 { b } else { 0 };
             add_fd(Object::Event(Arc::new(SpinLock::new((a as u32 as u64, flags & 1 != 0, 0)))), flags & 0x80800 | 2, 0)

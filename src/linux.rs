@@ -727,14 +727,16 @@ fn kill(target: i32, signal: u32) -> i64 {
     let uid = tasks::cred().uid;
     let mut found = false;
     let mut stop = Vec::new();
-    for s in STATES.lock().iter_mut().filter(|s| s.ended.is_none()) {
+    for s in STATES.lock().iter_mut() {
         let hit = match target {
             1.. => s.pid == target as u32,
             0 => s.group == group,
             -1 => s.terminal == terminal && s.pid != me,
             _ => s.group == target.unsigned_abs(),
         };
-        if hit && (uid == 0 || tasks::owner(s.pid) == Some(uid)) {
+        if hit && s.ended.is_some() {
+            found |= target > 0 && (uid == 0 || s.ids.user[0] == uid); // จบแล้วแต่แม่ยังไม่มารับผล: ยังนับว่ามีตัวตน
+        } else if hit && (uid == 0 || tasks::owner(s.pid) == Some(uid)) {
             found = true;
             if signal > 0 && post(s, signal, Sender { code: 0, pid: me, uid, status: 0 }) && s.pid != me {
                 stop.push(s.pid);
@@ -1061,7 +1063,7 @@ fn fork(context: &Context, flags: u64, stack: u64, ids: (u64, u64), tls: Option<
     if stack != 0 {
         child.frame.rsp = stack;
     }
-    let mask = thread(|t| t.blocked);
+    let (mask, alt) = thread(|t| (t.blocked, t.alt));
     let mut new = state(|s| s.clone());
     let pid = tasks::reserve_id();
     // libc จำหมายเลขของตัวเองไว้ในหน่วยความจำ: ต้องเปลี่ยนในสำเนาของลูกก่อนที่มันจะเริ่มทำ
@@ -1079,7 +1081,7 @@ fn fork(context: &Context, flags: u64, stack: u64, ids: (u64, u64), tls: Option<
             new.pid = pid;
             new.pending = 0;
             // ลูกมี thread เดียว = สำเนาของคนที่เรียก fork
-            new.threads = alloc::vec![Thread { id: pid, blocked: mask, pending: 0, before_suspend: None, alt: (0, 0), fault: 0 }];
+            new.threads = alloc::vec![Thread { id: pid, blocked: mask, pending: 0, before_suspend: None, alt: if share { (0, 0) } else { alt }, fault: 0 }];
             new.killed = None;
             new.alarm = (0, 0);
             (new.children_time, new.time, new.death_signal) = (0, 0, 0);
@@ -1279,9 +1281,10 @@ fn exec(path: u64, argv: u64, envp: u64) -> Result<(u64, u64, u64), i64> {
     let mut argv = text_list(argv)?;
     let envp = text_list(envp)?;
     let root = state(|s| s.root.clone());
-    // รันของที่ fd ชี้อยู่ (fexecve ผ่าน /proc/self/fd/N)
-    if let Some(Node::Opened(Object::File(f))) = proc::node(&path) {
-        path = f.lock().path.clone();
+    match proc::node(&path) {
+        Some(Node::Opened(Object::File(f))) => path = f.lock().path.clone(), // ของที่ fd ชี้อยู่ (fexecve ผ่าน /proc/self/fd/N)
+        Some(Node::Link(_, Some(to))) => path = to, // /proc/self/exe = รันตัวเองอีกตัว (Chromium สร้างลูกแบบนี้)
+        _ => {}
     }
     // pip เรียกตัวโหลดของ musl ตรง ๆ เพื่อถามรุ่น: ใช้ตัวที่อยู่ข้างโปรแกรมที่รันอยู่ ถ้า /lib ไม่มี
     if path.starts_with("lib/ld-musl-") && !FS.lock().exists(&path) {
@@ -1347,13 +1350,73 @@ fn exec(path: u64, argv: u64, envp: u64) -> Result<(u64, u64, u64), i64> {
     Ok((cr3, image.start, image.stack))
 }
 
+// ช่องส่งค่ากว้าง 64 บิตเสมอ แต่ค่าที่ภาษา C เรียกว่า int มีแค่ 32 บิตล่าง ครึ่งบนเป็นขยะได้ (compiler ไม่ล้างให้)
+// เคอร์เนลต้องตัดเอง ไม่งั้นไฟล์หมายเลข 4 กลายเป็น 0x500000004 | บิตที่ i = ช่องที่ i: (มีเครื่องหมาย, ไม่มีเครื่องหมาย)
+fn narrow(number: u64, mut values: [u64; 6]) -> [u64; 6] {
+    let (signed, unsigned) = match number {
+        0 | 1 | 3 | 5 | 17..=20 | 32 | 42 | 43 | 49 | 51 | 52 | 74 | 75 | 77 | 78 | 81 | 91 | 93 | 217 | 221 | 229 | 258 | 259 | 261 | 267 | 268 | 287 | 295 | 296 | 306 => (0b1, 0),
+        8 | 46 | 47 | 61 | 263 | 269 => (0b1, 0b100),
+        9 => (0b1_0000, 0b1100),
+        10 | 28 | 318 => (0, 0b100),
+        16 | 48 | 62 | 72 | 73 | 200 | 203 | 204 | 230 | 285 | 286 | 302 | 424 | 434 => (0b1, 0b10),
+        33 | 40 | 50 => (0b11, 0),
+        292 | 438 => (0b11, 0b100),
+        41 | 53 | 436 => (0, 0b111),
+        44 | 45 | 262 | 280 | 282 | 288 | 289 => (0b1, 0b1000),
+        54 => (0b1, 0b1_0110),
+        55 => (0b1, 0b110),
+        7 => (0b100, 0),
+        234 => (0b11, 0b100),
+        247 => (0b10, 0b1001),
+        202 => (0, 0b10_0110),
+        97 | 157 | 160 | 14 | 291 => (0, 0b1),
+        228 => (0b1, 0),
+        13 => (0, 0b1),
+        140 | 141 => (0b110, 0b1),
+        232 | 281 => (0b1101, 0),
+        233 => (0b101, 0b10),
+        257 | 299 | 307 | 332 | 439 | 452 => (0b1, 0b1100),
+        260 => (0b1, 0b1_1100),
+        264 | 275 | 326 => (0b101, 0),
+        265 | 316 => (0b101, 0b1_0000),
+        266 => (0b10, 0),
+        283 | 290 => (0, 0b11),
+        293 | 319 => (0, 0b10),
+        _ => (0, 0),
+    };
+    for (i, v) in values.iter_mut().enumerate() {
+        if signed >> i & 1 != 0 {
+            *v = *v as i32 as i64 as u64;
+        } else if unsigned >> i & 1 != 0 {
+            *v = *v as u32 as u64;
+        }
+    }
+    values
+}
+
+// เครื่องมือหาบั๊ก (แบบ strace): build ด้วย env MYOS_TRACE=ชื่อโปรแกรม แล้วทุก system call ของมันออกทาง serial
+// (MYOS_LINE=คำ = เฉพาะตัวที่บรรทัดคำสั่งมีคำนี้ เช่น --type=renderer)
+// serial ช้า: MYOS_CALLS=errors = เฉพาะที่ล้มเหลว (ไม่นับ EAGAIN กับ ENOENT ที่เป็นเรื่องปกติ), MYOS_CALLS=9,59 = เฉพาะเลขเหล่านี้
+fn trace_after(number: u64, args: [u64; 5], result: i64) {
+    let shown = match option_env!("MYOS_CALLS") {
+        None => true,
+        Some("errors") => (-4095..0).contains(&result) && !matches!(-result, 2 | 11 | 110),
+        Some(list) => list.split(',').any(|n| n.parse() == Ok(number)),
+    };
+    if shown {
+        let path = if matches!(number, 59 | 257 | 262 | 89 | 21) { text_at(args[matches!(number, 257 | 262) as usize]).unwrap_or_default() } else { String::new() };
+        serial_println!("[{} {}] {}({:x}, {:x}, {:x}, {:x}, {:x}) = {} {}", crate::pic::ticks(), tasks::current_id(), number, args[0], args[1], args[2], args[3], args[4], result, path);
+    }
+}
+
 // ทางเข้าของทุก system call จากโปรแกรม Linux
 pub fn system_call(context: &mut Context) {
     let f = &context.frame;
     let (number, a, b, c, d, e) = (f.rax, f.rdi, f.rsi, f.rdx, f.r10, f.r8);
-    // เครื่องมือหาบั๊ก (แบบ strace): build ด้วย env MYOS_TRACE=ชื่อโปรแกรม แล้วทุก system call ของมันออกทาง serial
-    let traced = option_env!("MYOS_TRACE").is_some_and(|name| state(|s| s.exe.ends_with(name)));
-    if traced {
+    let traced = option_env!("MYOS_TRACE").is_some_and(|name| {
+        state(|s| s.exe.ends_with(name) && option_env!("MYOS_LINE").map_or(true, |word| s.line.windows(word.len()).any(|w| w == word.as_bytes())))
+    });
+    if traced && option_env!("MYOS_CALLS").is_none() {
         serial_println!("[{} {}] {}({:x}, {:x}, {:x}, {:x}, {:x})", crate::pic::ticks(), tasks::current_id(), number, a, b, c, d, e);
     }
     let result = match number {
@@ -1371,10 +1434,13 @@ pub fn system_call(context: &mut Context) {
             Ok((cr3, start, stack)) => process::jump(cr3, start, stack),
             Err(e) => e,
         },
-        _ => handle(number, a, b, c, d, e, f.r9),
+        _ => {
+            let [a, b, c, d, e, f] = narrow(number, [a, b, c, d, e, f.r9]);
+            handle(number, a, b, c, d, e, f)
+        }
     };
     if traced {
-        serial_println!("[{} {}] {} = {}", crate::pic::ticks(), tasks::current_id(), number, result);
+        trace_after(number, [a, b, c, d, e], result);
     }
     context.frame.rax = result as u64;
     deliver(context, number);
@@ -2322,7 +2388,8 @@ fn stat_path(path: &str, follow: bool) -> Result<Stat, i64> {
     match proc::node(path) {
         None => {}
         Some(Node::Text(text)) => return other(0o100444, text.len() as u64),
-        Some(Node::Folder(_)) => return other(0o040755, 4096),
+        // จำนวนลิงก์ของโฟลเดอร์ = 2 + โฟลเดอร์ย่อย: Chromium นับ thread ของตัวเองจาก /proc/self/task แบบนี้
+        Some(Node::Folder(list)) => return other(0o040755, 4096).map(|s| Stat { links: 2 + list.iter().filter(|(_, kind)| *kind == proc::FOLDER).count() as u32, ..s }),
         Some(Node::Thing(o @ (Object::Pty(..) | Object::Terminal(1..)))) if path != "dev/tty" => return stat_object(o),
         Some(Node::Thing(o)) => return other(0o020666, 0).map(|s| Stat { device: proc::device_number(&o, path), ..s }),
         Some(Node::Link(text, to)) => return match to {
@@ -2725,7 +2792,13 @@ fn map(hint: u64, length: u64, protection: u64, flags: u64, fd: u64, offset: u64
             m.unmap(hint, hint + length); // ทับของเดิม
             hint
         } else {
-            m.find_gap(length).ok_or(-ENOMEM)?
+            // ที่อยู่ที่โปรแกรมเสนอมา: ว่างก็ให้ตามนั้น (เครื่องยนต์ JavaScript อยากให้โค้ดที่สร้างเองอยู่ใกล้ตัวโปรแกรม)
+            let wish = hint & !(PAGE - 1);
+            if wish != 0 && in_user(wish, length) && (wish >= USER_BASE || m.has_low()) && m.is_free(wish, length) {
+                wish
+            } else {
+                m.find_gap(length).ok_or(-ENOMEM)?
+            }
         };
         m.insert(start, Region { end: start + length, allowed, kind, shared, stack: false });
         Ok(start)
@@ -2766,9 +2839,12 @@ fn protect(start: u64, length: u64, protection: u64) -> i64 {
 
 fn advise(start: u64, length: u64, what: u64) -> i64 {
     let (Some((a, b)), Some(space)) = (pages(start, length), tasks::current_space()) else { return -EINVAL };
-    // 4 = ไม่ใช้แล้วทิ้งได้เลย, 8 = ทิ้งได้เมื่อ RAM ไม่พอ (เราทิ้งเลย ผลเหมือนกันตามสัญญา) ที่เหลือเป็นแค่คำใบ้
-    if matches!(what, 4 | 8) {
-        space.with(|m| m.forget(a, b));
+    match what {
+        // 4 = ไม่ใช้แล้วทิ้งได้เลย, 8 = ทิ้งได้เมื่อ RAM ไม่พอ (เราทิ้งเลย ผลเหมือนกันตามสัญญา)
+        4 | 8 => space.with(|m| m.forget(a, b)),
+        22 | 23 => return if vm::fault_in(a, b - a, what == 23).is_ok() { 0 } else { -EFAULT }, // ขอ RAM เดี๋ยวนี้เลย
+        0..=3 | 10..=21 => {} // แค่คำใบ้
+        _ => return -EINVAL, // อย่ารับปากสิ่งที่ไม่ได้ทำ (เช่น 102 = ช่องกันชน)
     }
     0
 }
@@ -3049,6 +3125,7 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
         }
         149..=152 | 325 => 0, // mlock ฯลฯ: ไม่รับประกัน แต่ไม่ผิด
         221 | 273 => 0, // fadvise set_robust_list
+        319 if b & !3 != 0 => -EINVAL, // ธงที่เราไม่รู้จัก (โปรแกรมลองส่งมั่วเพื่อดูว่าเคอร์เนลรุ่นไหน ต้องปฏิเสธ)
         319 => match fs::open_nameless() {
             // memfd_create: ไฟล์ที่ไม่มีชื่อ ใช้เป็นหน่วยความจำร่วม
             Ok(h) => {

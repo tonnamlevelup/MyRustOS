@@ -675,7 +675,21 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> Op
             let out: Vec<u8> = [low, low, 0, high, high, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
             if b == 0 { 0 } else { put(b, &out[..if version == 0x1998_0330 { 12 } else { 24 }]) }
         }
-        126 => -EPERM,
+        126 => {
+            // capset: สิทธิ์ของเรามีแค่สองแบบ (root ครบ คนอื่นไม่มี) ขอให้เป็นอย่างที่เป็นอยู่แล้ว = ได้ อย่างอื่นทำไม่ได้
+            // (Chromium สั่ง "ทิ้งสิทธิ์พิเศษทั้งหมด" ก่อนเริ่มงาน ผู้ใช้ธรรมดาไม่มีอยู่แล้ว)
+            let Some(version) = user_slice(a, 4).and_then(|b| u32_at(&b, 0)) else { return Some(-EFAULT) };
+            let words = if version == 0x1998_0330 { 3usize } else { 6 };
+            let Some(want) = user_slice(b, words as u64 * 4) else { return Some(-EFAULT) };
+            let now = if tasks::cred().is_root() { u64::MAX >> 23 } else { 0 };
+            // ชุดละสามคำ: ใช้อยู่, ใช้ได้, ส่งต่อได้ | ชุดแรก = 32 บิตล่าง
+            let same = (0..words / 3).all(|i| {
+                let part = (now >> (32 * i)) as u32;
+                let at = |k: usize| u32_at(&want, (i * 3 + k) * 4).unwrap_or(1);
+                at(0) == part && at(1) == part && at(2) & !part == 0
+            });
+            if same { 0 } else { -EPERM }
+        }
         135 => if a as u32 == u32::MAX || a == 0 { 0 } else { -EINVAL }, // personality: มีแบบเดียว
         // ตัวจัดเวลา: มีแบบธรรมดา (SCHED_OTHER) แบบเดียว
         142 | 251 => 0,
@@ -729,6 +743,8 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> Op
         165 | 166 | 308 | 155 | 169 | 175 | 176 | 313 | 246 | 167 | 168 | 170 | 171 | 164 | 227 | 305 | 159 => -EPERM,
         303 | 304 => -ENOTSUP,
         // โปรแกรมลองถามก่อนใช้ และมีทางสำรองเมื่อไม่มี: ไม่ต้องจดลง serial
+        297 => kill_thread(b as u32, c as u32), // rt_tgsigqueueinfo
+        329..=331 => -ENOSYS, // กุญแจหน่วยความจำ (pkey): CPU มีแต่เรายังไม่เปิด
         435 | 437 | 253 | 254 | 255 | 294 | 314 | 315 | 317 | 334 | 203 | 425..=427 | 428..=433 | 442..=446 | 449..=462 | 298 | 321 | 323 | 300 | 301 | 248..=250 | 101 | 310 | 311 | 312 => -ENOSYS,
         _ => return None,
     })

@@ -648,6 +648,13 @@ impl AddressSpace {
         self.regions.insert(start, region);
     }
 
+    pub fn is_free(&self, start: u64, length: u64) -> bool {
+        let end = start + length;
+        let before = self.regions.range(..end).next_back().map_or(true, |(_, r)| r.end <= start);
+        // stack ที่อยู่เหนือขึ้นไปต้องยังโตได้
+        before && self.regions.range(end..).next().map_or(true, |(&s, r)| !r.stack || end <= s.min(r.end - MOST_STACK) - GUARD)
+    }
+
     // ที่ว่างยาว length สำหรับ mmap
     pub fn find_gap(&self, length: u64) -> Option<u64> {
         let mut at = self.base;

@@ -16,7 +16,7 @@ pub enum Node {
     Opened(Object),               // /proc/PID/fd/N
 }
 
-const FOLDER: u8 = 4;
+pub const FOLDER: u8 = 4;
 const FILE: u8 = 8;
 const LINK: u8 = 10;
 const DEVICE: u8 = 2;
