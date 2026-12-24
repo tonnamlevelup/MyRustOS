@@ -24,7 +24,74 @@ pub type Glyph = u16;
 const THAI_BASE: Glyph = 0x100;
 
 // รูปของ glyph 16 แถว
+// ตัวที่ฟอนต์ไม่มีแต่คำนวณรูปได้: ช่องแบ่งส่วน ▁▂▎▛▜ (U+2580-259F) และจุดเบรลล์ ⠋⠙⠹ (U+2800-28FF)
+// โปรแกรมใน Terminal ใช้วาดรูป แถบความคืบหน้า และตัวหมุนระหว่างรอ
+const BLOCKS: Glyph = 0x200;
+const DOTS: Glyph = 0x300;
+
+const fn block(n: usize) -> [u8; 16] {
+    // บิตของสี่ช่องย่อย: 1 = บนซ้าย 2 = บนขวา 4 = ล่างซ้าย 8 = ล่างขวา (U+2596 ถึง U+259F)
+    const QUARTERS: [u8; 10] = [4, 8, 1, 13, 9, 7, 11, 2, 6, 14];
+    let mut rows = [0u8; 16];
+    let mut y = 0;
+    while y < 16 {
+        rows[y] = match n {
+            0x01..=0x07 if y >= 16 - 2 * n => 0xFF, // สูงขึ้นมาจากล่าง n ใน 8
+            0x09..=0x0F => !(0xFF >> (0x10 - n)),   // กว้างจากซ้าย 7 ถึง 1 ใน 8
+            0x14 if y < 2 => 0xFF,
+            0x15 => 0x01,
+            0x16..=0x1F => {
+                let half = if y < 8 { QUARTERS[n - 0x16] & 3 } else { QUARTERS[n - 0x16] >> 2 };
+                (if half & 1 != 0 { 0xF0 } else { 0 }) | (if half & 2 != 0 { 0x0F } else { 0 })
+            }
+            _ => 0,
+        };
+        y += 1;
+    }
+    rows
+}
+
+const fn dots(n: usize) -> [u8; 16] {
+    const PLACES: [(usize, u8); 8] = [(0, 0x60), (1, 0x60), (2, 0x60), (0, 0x06), (1, 0x06), (2, 0x06), (3, 0x60), (3, 0x06)];
+    let mut rows = [0u8; 16];
+    let mut i = 0;
+    while i < 8 {
+        if n >> i & 1 != 0 {
+            let (row, bits) = PLACES[i];
+            rows[row * 4 + 1] |= bits;
+            rows[row * 4 + 2] |= bits;
+        }
+        i += 1;
+    }
+    rows
+}
+
+static BLOCK_ROWS: [[u8; 16]; 32] = {
+    let mut all = [[0; 16]; 32];
+    let mut i = 0;
+    while i < 32 {
+        all[i] = block(i);
+        i += 1;
+    }
+    all
+};
+static DOT_ROWS: [[u8; 16]; 256] = {
+    let mut all = [[0; 16]; 256];
+    let mut i = 0;
+    while i < 256 {
+        all[i] = dots(i);
+        i += 1;
+    }
+    all
+};
+
 fn glyph_rows(g: Glyph) -> &'static [u8] {
+    if g >= BLOCKS && g < BLOCKS + 32 {
+        return &BLOCK_ROWS[(g - BLOCKS) as usize];
+    }
+    if g >= DOTS && g < DOTS + 256 {
+        return &DOT_ROWS[(g - DOTS) as usize];
+    }
     if g >= THAI_BASE && g < THAI_BASE + 0x80 {
         &THAI_FONT[(g - THAI_BASE) as usize]
     } else {
@@ -841,6 +908,8 @@ pub fn text_width_mono(text: &str) -> i32 {
 pub fn to_glyph(c: char) -> Glyph {
     match c as u32 {
         0xE01..=0xE5B => THAI_BASE + (c as u32 - 0xE00) as Glyph,
+        0x2581..=0x2583 | 0x2585..=0x2587 | 0x2589..=0x258B | 0x258D..=0x258F | 0x2594..=0x259F => BLOCKS + (c as u32 - 0x2580) as Glyph,
+        0x2800..=0x28FF => DOTS + (c as u32 - 0x2800) as Glyph,
         _ => to_font_byte(c) as Glyph,
     }
 }
@@ -856,6 +925,8 @@ pub fn glyph_char(g: Glyph) -> char {
         0x00..=0x1F => CP437_LOW.chars().nth(g as usize).unwrap_or('?'),
         0x80..=0xFF => CP437_HIGH.chars().nth(g as usize - 0x80).unwrap_or('?'),
         THAI_BASE..=0x17F => char::from_u32(0xE00 + (g as u32 - THAI_BASE as u32)).unwrap_or('?'),
+        BLOCKS..=0x21F => char::from_u32(0x2580 + (g - BLOCKS) as u32).unwrap_or('?'),
+        DOTS..=0x3FF => char::from_u32(0x2800 + (g - DOTS) as u32).unwrap_or('?'),
         _ => '?',
     }
 }
@@ -876,7 +947,20 @@ pub fn to_font_byte(c: char) -> u8 {
         '╯' => 0xD9,
         '━' | '–' | '—' | '╌' | '┄' => 0xC4,
         '┃' | '╎' | '┆' => 0xB3,
-        '•' | '●' => 0x07,
+        '•' | '●' | '⏺' | '◉' | '◐' | '◑' | '◒' | '◓' => 0x07,
+        '○' | '◯' | '◌' => 0x09,
+        '✻' | '✶' | '✽' | '✢' | '✳' | '✱' | '✲' | '✴' | '✷' | '✸' | '✹' | '✺' | '★' | '☆' => b'*',
+        '❯' | '›' => b'>',
+        '❮' | '‹' => b'<',
+        '✗' | '✘' | '✕' | '✖' | '×' | '☒' => b'x',
+        '⎿' | '↳' => 0xC0,
+        '⏵' => 0x10,
+        '⏸' => 0xBA,
+        '⚠' => b'!',
+        'ℹ' => b'i',
+        '⋮' => b':',
+        '╱' => b'/',
+        '╲' => b'\\',
         '‘' | '’' => b'\'',
         '“' | '”' => b'"',
         '…' => 0xFA,

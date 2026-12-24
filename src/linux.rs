@@ -898,6 +898,13 @@ fn kill_thread(target: u32, signal: u32) -> i64 {
     0
 }
 
+// ปุ่ม Enter ต้องส่งเป็น \r ไหม: เทอร์มินัลส่ง \r เสมอ แล้วเคอร์เนลแปลงเป็น \n ให้ เว้นแต่โปรแกรมขอรับแป้นดิบ (ปิด ICRNL)
+// โปรแกรมเต็มจอแยกสองตัวนี้: Claude Code และ nano ถือว่า \n คือ Ctrl+J ไม่ใช่ Enter
+pub fn wants_return(pid: u32) -> bool {
+    const ICRNL: u32 = 0x100;
+    terminal(pid, |t| u32_at(&t.settings, 0).unwrap_or(ICRNL) & ICRNL == 0 && u32_at(&t.settings, LFLAG).unwrap_or(2) & 2 == 0).unwrap_or(false)
+}
+
 // กด Ctrl+C ในหน้าต่าง terminal ของโปรแกรม pid คืน false = ไม่ใช่โปรแกรม Linux
 pub fn interrupt(pid: u32) -> bool {
     let Some((flags, foreground)) = TERMINALS.lock().iter().find(|t| t.id == pid).map(|t| (u32_at(&t.settings, LFLAG).unwrap_or(1), t.foreground)) else { return false };
@@ -2991,14 +2998,31 @@ fn protect(start: u64, length: u64, protection: u64) -> i64 {
     }
 }
 
+// ช่วงที่โปรแกรม "ถามถึง" (madvise, msync, mincore): ที่อยู่ไหนก็ถามได้ แม้ที่ที่ไม่มีวันเป็นของมัน เช่นหน้า 0
+// คำตอบของ Linux คือ ENOMEM = ตรงนั้นว่าง (Claude Code ถามหน้า 0 แบบนี้ก่อนเริ่ม ตอบอย่างอื่น = มันไม่ยอมทำงาน)
+fn asked(start: u64, length: u64) -> Option<(u64, u64)> {
+    let end = start.checked_add(length)?.checked_add(PAGE - 1)? & !(PAGE - 1);
+    (start % PAGE == 0).then_some((start, end))
+}
+
 fn advise(start: u64, length: u64, what: u64) -> i64 {
-    let (Some((a, b)), Some(space)) = (pages(start, length), tasks::current_space()) else { return -EINVAL };
+    let (Some((a, b)), Some(space)) = (asked(start, length), tasks::current_space()) else { return -EINVAL };
+    // 18 = ล้างเป็นศูนย์ในโปรแกรมลูกหลัง fork: เรายังไม่ทำ ต้องบอกว่าไม่ทำ (ตัวสุ่มกุญแจของบางโปรแกรมเชื่อคำตอบนี้)
+    if !matches!(what, 0..=4 | 8 | 10..=17 | 19..=23) {
+        return -EINVAL;
+    }
+    if !space.with(|m| m.covers(a, b)) {
+        // มีช่องว่าง: Linux ทำส่วนที่มีให้แล้วตอบ ENOMEM
+        if matches!(what, 4 | 8) && in_user(a, b - a) {
+            space.with(|m| m.forget(a, b));
+        }
+        return -ENOMEM;
+    }
     match what {
         // 4 = ไม่ใช้แล้วทิ้งได้เลย, 8 = ทิ้งได้เมื่อ RAM ไม่พอ (เราทิ้งเลย ผลเหมือนกันตามสัญญา)
         4 | 8 => space.with(|m| m.forget(a, b)),
         22 | 23 => return if vm::fault_in(a, b - a, what == 23).is_ok() { 0 } else { -EFAULT }, // ขอ RAM เดี๋ยวนี้เลย
-        0..=3 | 10..=21 => {} // แค่คำใบ้
-        _ => return -EINVAL, // อย่ารับปากสิ่งที่ไม่ได้ทำ (เช่น 102 = ช่องกันชน)
+        _ => {} // แค่คำใบ้
     }
     0
 }
@@ -3268,7 +3292,7 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
         25 => remap(a, b, c, d),
         27 => {
             // mincore: ตอบทีละไม่เกิน 1 GB (คำตอบ 256 KB) กันขอทีเดียวทั้งที่อยู่
-            let (Some((from, to)), Some(space)) = (pages(a, b.min(1 << 30)), tasks::current_space()) else { return -EINVAL };
+            let (Some((from, to)), Some(space)) = (asked(a, b.min(1 << 30)), tasks::current_space()) else { return -EINVAL };
             match space.with(|m| m.resident(from, to)) {
                 Some(answer) if b <= 1 << 30 => put(c, &answer),
                 _ => -ENOMEM,
@@ -3277,6 +3301,13 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
         28 => advise(a, b, c),
         26 => {
             // msync: ที่เขียนผ่าน mmap ลงไฟล์ (โปรแกรมอื่นเห็นอยู่แล้ว) 4 = รอจนลงดิสก์
+            let (Some((from, to)), Some(space)) = (asked(a, b), tasks::current_space()) else { return -EINVAL };
+            if c & !7 != 0 || c & 5 == 5 {
+                return -EINVAL;
+            }
+            if !space.with(|m| m.covers(from, to)) {
+                return -ENOMEM;
+            }
             if c & 4 != 0 {
                 fs::sync();
             }

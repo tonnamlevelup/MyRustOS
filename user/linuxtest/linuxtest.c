@@ -652,6 +652,12 @@ static void memory_tests(void) {
     /* two pages just written, and one far behind them (the kernel may hand out the next few ahead of time) */
     long core = S3(27, big + (4 << 20) - 8192, 8192, in) | S3(27, big + (64 << 20), 4096, in + 2);
     check("mincore tells which pages are in memory", core == 0 && in[0] == 1 && in[1] == 1 && in[2] == 0 && S3(27, big + 1, 4096, in) == -22, in[0] * 100 + in[1] * 10 + in[2]);
+    /* asking about memory nobody asked for: "nothing there" (-12), also for page 0. Claude Code will not start otherwise */
+    int nothing = S3(28, 0, 4096, 0) == -12 && S3(26, 0, 4096, 1) == -12 && S3(27, 0, 4096, in) == -12;
+    S3(11, big + (128 << 20), 4096, 0);
+    int hole = S3(28, big + (127 << 20), 2 << 20, 0) == -12 && S3(26, big + (127 << 20), 2 << 20, 1) == -12 && S3(28, big, 4096, 0) == 0 && S3(26, big, 4096, 1) == 0;
+    check("madvise, msync and mincore say when nothing is there", nothing && hole, nothing * 10 + hole);
+    check("madvise refuses what it does not do", S3(28, big, 4096, 18) == -22 && S3(28, big, 4096, -1) == -22 && S3(28, big + 1, 4096, 0) == -22 && S3(26, big, 4096, 5) == -22, 0);
     check("madvise gives it back, zeroed", S3(28, big, 4 << 20, 4) == 0 && resident() - before < 40 && big[0] == 0 && big[8192] == 0, resident() - before);
     big[5] = 77;
     long child = S0(57);
@@ -838,7 +844,13 @@ done:
     r = S6(44, b6, "udp6", 4, 0, own, 28);
     got = S6(45, a6, back, 100, 0, 0, 0);
     check("UDP over IPv6", r == 4 && got == 4 && back[3] == '6', got);
-    S1(3, a6), S1(3, b6);
+    /* an IPv6 UDP socket may be given a plain IPv4 address (glibc tries every address of a name this way) */
+    int a4 = S3(41, 2, 2, 0); S3(49, a4, address(0), 16);
+    r = S3(42, b6, address(port_of(a4)), 16);
+    long mixed = S3(1, b6, "4in6", 4);
+    got = S6(45, a4, back, 100, 0, 0, 0);
+    check("an IPv6 UDP socket talks to an IPv4 address", r == 0 && mixed == 4 && got == 4 && back[0] == '4', r);
+    S1(3, a6), S1(3, b6), S1(3, a4);
     int pair[2];
     r = S4(53, 1, 1, 0, pair);
     S3(1, pair[0], "ab", 2);

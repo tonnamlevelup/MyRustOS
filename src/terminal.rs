@@ -114,6 +114,7 @@ Disks: df, mount (USB/FAT disks are in /mnt, read-only), mount -w NAME (allow wr
   swapon, swapoff   the part of memory that is on the disk (/swapfile)
   osupdate          is there a newer My Rust OS?  sudo osupdate install | remove
   debian [COMMAND]  real Debian programs: sudo debian get NAME, or sudo apt install NAME
+                    get also knows brave-browser and claude-code (then type: claude)
   growdisk (use the free space after the end), cryptdisk (is the disk encrypted?)
   quota, repquota, setquota NAME SIZE [FILES]   how much disk a user may use
 Sound: play FILE.wav/.flac/.mp3/.m4a/.mp4, play [NOTES] (play C D E F G:2 - C5), beep [HZ] [MS], volume [0-100|mute]
@@ -275,6 +276,8 @@ pub struct Terminal {
     marked: (usize, usize, Color),  // ตำแหน่งที่โปรแกรมสั่งให้จำ (ESC 7)
     saved: Option<Picture>,  // จอเดิมระหว่างที่ vi ใช้ "จอสำรอง" ออกแล้วเอากลับมา
     hide_cursor: bool,
+    wants_mouse: bool, // โปรแกรมขอรับเมาส์เอง (ESC[?1000h): เราส่งให้แค่ล้อ ลากเมาส์ยังเป็นการเลือกข้อความ
+    brackets: bool, // โปรแกรมขอให้ใส่กรอบรอบข้อความที่วาง (ESC[?2004h)
     quiet: bool, // โปรแกรมหน้าจอเป็นเครื่องมือ: จบด้วยรหัส 0 ไม่ต้องพิมพ์สรุป
     foreground: Option<(u32, String)>, // โปรแกรมผู้ใช้ (ring 3) ที่กำลังรันอยู่หน้าจอ: (pid, ชื่อ) แป้นพิมพ์ส่งให้มัน
 }
@@ -323,6 +326,8 @@ impl Terminal {
             marked: (0, 0, Color::Normal),
             saved: None,
             hide_cursor: false,
+            wants_mouse: false,
+            brackets: false,
             quiet: false,
         }
     }
@@ -921,7 +926,11 @@ impl Terminal {
         if !body.is_ascii() {
             return;
         }
-        let private = body.starts_with('?');
+        // ขึ้นต้นด้วยเครื่องหมาย = คนละคำสั่งกับตัวที่ลงท้ายเหมือนกัน: ESC[<u เป็นเรื่องคีย์บอร์ด ไม่ใช่ ESC[u (กลับไปที่จำไว้)
+        let private = body.starts_with(['?', '<', '=', '>']);
+        if private && !matches!((body.as_bytes()[0], command), (b'?', 'h' | 'l' | 'J' | 'K')) {
+            return;
+        }
         let numbers: Vec<usize> = body.trim_start_matches(|c| "?>=!".contains(c)).split(';').map(|n| n.parse().unwrap_or(0)).collect();
         let first = numbers[0];
         let n = first.clamp(1, 1000); // ไม่ใส่เลข = 1
@@ -1014,10 +1023,18 @@ impl Terminal {
                 match first {
                     25 => self.hide_cursor = !on,
                     47 | 1047 | 1049 => self.other_screen(on),
+                    2004 => self.brackets = on,
+                    1000 | 1002 | 1003 => self.wants_mouse = on,
                     _ => {}
                 }
             }
             // โปรแกรมถามว่าเคอร์เซอร์อยู่ไหน: ตอบกลับเหมือนมีคนพิมพ์
+            // โปรแกรมถามว่าเป็นเทอร์มินัลแบบไหน: ตอบแบบจอของ Linux (ไม่ตอบ = บางโปรแกรมรอจนหมดเวลาทุกครั้งที่เปิด)
+            'c' if first == 0 => {
+                if let Some((pid, _)) = &self.foreground {
+                    crate::process::send_input(*pid, "\u{1b}[?6c");
+                }
+            }
             'n' if first == 6 => {
                 if let Some((pid, _)) = &self.foreground {
                     crate::process::send_input(*pid, &alloc::format!("\u{1b}[{};{}R", self.row + 1, self.col + 1));
@@ -1121,6 +1138,8 @@ impl Terminal {
         // โปรแกรมอาจจบโดยไม่คืนจอ (พัง ถูกหยุด)
         self.escape.clear();
         self.hide_cursor = false;
+        self.brackets = false;
+        self.wants_mouse = false;
         self.color = Color::Normal;
         self.other_screen(false);
         if self.col > 0 {
@@ -1155,6 +1174,10 @@ impl Terminal {
                 let _ = write!(self, "^C");
             }
             Key::Char('\u{8}') if vt => crate::process::send_input(pid, "\u{7f}"),
+            Key::Char('\n') if vt && crate::linux::wants_return(pid) => crate::process::send_input(pid, "\r"),
+            Key::Char('\t') if vt && crate::keyboard::shift_held() => crate::process::send_input(pid, "\u{1b}[Z"),
+            // วาง (แบบ Windows Terminal) ไม่มีอะไรในคลิปบอร์ด = ส่งเป็นแป้น Ctrl+V ธรรมดา
+            Key::Ctrl('v') if !crate::clipboard::get().is_empty() => self.paste_to(pid, vt),
             Key::Ctrl(c) if c.is_ascii_alphabetic() => {
                 let mut buffer = [0u8; 4];
                 crate::process::send_input(pid, ((c as u8 & 0x1F) as char).encode_utf8(&mut buffer));
@@ -1182,6 +1205,20 @@ impl Terminal {
             }
             _ => {}
         }
+    }
+
+    // วางข้อความให้โปรแกรมที่ใช้หน้าต่างนี้อยู่ เหมือนมีคนพิมพ์
+    fn paste_to(&mut self, pid: u32, vt: bool) {
+        let text = crate::clipboard::get();
+        if !vt {
+            let first = text.lines().next().unwrap_or(""); // โปรแกรมของเราเองอ่านทีละบรรทัด: ผู้ใช้กด Enter เอง
+            return crate::process::send_input(pid, &first.replace(|c: char| c.is_control(), ""));
+        }
+        let enter = if crate::linux::wants_return(pid) { "\r" } else { "\n" };
+        // ตัวควบคุมในข้อความต้องทิ้ง: ไม่งั้นข้อความจากเว็บแกล้งเป็นแป้นลัด หรือปิดกรอบ "นี่คือของที่วาง" เองแล้วสั่งงานต่อได้
+        let clean = text.replace("\r\n", "\n").replace(|c: char| c.is_control() && c != '\n' && c != '\t', "").replace('\n', enter);
+        let (open, close) = if self.brackets { ("\u{1b}[200~", "\u{1b}[201~") } else { ("", "") };
+        crate::process::send_input(pid, &alloc::format!("{}{}{}", open, clean, close));
     }
 
     // เริ่มงานเบื้องหลัง แล้วจำไว้ว่าเป็นของ terminal นี้
@@ -1345,6 +1382,12 @@ impl Terminal {
     }
 
     pub fn wheel(&mut self, lines: i32) {
+        if let Some((pid, _)) = self.foreground.as_ref().filter(|_| self.wants_mouse) {
+            // ปุ่ม 64 = ล้อขึ้น 65 = ล้อลง ที่กลางจอ (ภาษา SGR ที่โปรแกรมรุ่นปัจจุบันใช้) desktop นับล้อหนึ่งรอยเป็น 3 บรรทัด
+            let report = alloc::format!("\u{1b}[<{};{};{}M", if lines < 0 { 64 } else { 65 }, self.cols / 2, self.rows / 2);
+            (0..lines.unsigned_abs().div_ceil(3).min(5)).for_each(|_| crate::process::send_input(*pid, &report));
+            return;
+        }
         if self.saved.is_some() && self.foreground.is_some() {
             // โปรแกรมใช้ทั้งจอ (vi, less): ไม่มีของเก่าให้ดู ส่งเป็นลูกศรให้โปรแกรมเลื่อนเอง
             for _ in 0..lines.unsigned_abs().min(9) {

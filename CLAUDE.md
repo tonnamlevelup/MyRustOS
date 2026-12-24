@@ -138,6 +138,11 @@ OS แนว Unix เขียนด้วย Rust ทำเพื่อเร�
   - วัด (QEMU 4 คอร์): เปิด 1.9 วินาที (ครั้งแรกหลังบูต ~6), เลื่อนหน้า 62 ภาพ/วินาที, 17 แท็บ = 24 โปรแกรม ~500 MB, ว่าง ~3% ของหนึ่งคอร์, วิดีโอ 720p ทิ้ง 6 จาก 243 ภาพ
   - ดูว่าโปรแกรมเรียกอะไร: `MYOS_TRACE` + `MYOS_LINE` (คำในบรรทัดคำสั่ง) + `MYOS_CALLS` (`errors` หรือเลขคั่นด้วย ,)
   - ยังไม่มี: การ์ดจอช่วยวาด/WebGL ใน Brave (วาดด้วย CPU), inotify, D-Bus, timer_create, ฟอนต์จีน/ญี่ปุ่น (`sudo apt install fonts-noto-cjk` น่าจะพอ ยังไม่ได้ลอง), ลากไฟล์เข้าเว็บ, ไมค์/กล้อง, DRM (Netflix) | ข้อความเตือนเรื่อง dbus, udev, inotify ใน Terminal ไม่มีผลกับการใช้
+- **Claude Code (2026-12-25, ผู้ใช้ขอ)**: `sudo debian get claude-code` แล้วพิมพ์ `claude` (คลัง apt ทางการของ Anthropic, รุ่น stable; สั่งซ้ำ = อัปเดต) | ผู้ผลิตที่มีคลังของตัวเองอยู่ใน `MAKERS` ของ debian.rs
+  - `madvise`/`msync`/`mincore` ถามถึงที่อยู่ไหนก็ได้ (`asked`) ที่ว่าง = ENOMEM แม้หน้า 0: Claude Code ถามก่อนเริ่ม | `madvise` 18 (WIPEONFORK) ต้องตอบ EINVAL จนกว่าจะทำจริง
+  - Terminal: Enter = `\r` เมื่อโปรแกรมปิด ICRNL (`wants_return`), Shift+Tab = `ESC[Z`, Ctrl+V = วางลงโปรแกรม (`paste_to`: ทิ้งตัวควบคุมในข้อความเสมอ ห้ามผ่อน ข้อความจากเว็บสั่งงานเองได้), ล้อเมาส์ส่งให้โปรแกรมที่ขอ (`wants_mouse`), ตอบ `ESC[c`
+  - รหัส `ESC[` ที่ตามด้วย `? < = >` เป็นคนละคำสั่งกับตัวที่ลงท้ายเหมือนกัน (`private`) เคยอ่าน `ESC[<u` เป็น `ESC[u` แล้วลบผิดแถว | ▛▎▂ และอักษรเบรลล์วาดจากสูตรใน gfx.rs (`BLOCKS`, `DOTS`)
+  - ทดสอบโดยไม่ใช้บัญชี: ตั้ง `ANTHROPIC_BASE_URL` ไปที่เซิร์ฟเวอร์จำลองกับ `ANTHROPIC_API_KEY` ปลอม แล้ว `claude -p ...` | **ห้ามล็อกอินแทนผู้ใช้** | ยังไม่ได้ลอง: บัญชีจริง, ห้อง Debian ที่ว่างเปล่า
 - **ไฟล์ของชั้น Linux (2026-12-24)**: `linux_unix.rs` unix socket (STREAM/DGRAM/SEQPACKET, ชื่อไฟล์/abstract, ส่ง fd `SCM_RIGHTS`, `SO_PEERCRED`), `linux_more.rs` (timerfd signalfd pidfd, waitid, rlimit, sendfile, ผนึก memfd, FIFO, setuid, chroot), `linux_proc.rs` (/proc /dev /sys = `Node`), `linux_pty.rs` (/dev/ptmx) | ลำดับหาเลข system call: socket → more → linux.rs
   - `Fd.object` เป็น `Held`: นับเองว่ามีกี่ fd ถือปลายนี้ (รวม fd ที่กำลังเดินทางในกล่องของ unix socket) ปิดผ่าน `close_fd`/`close_all` เสมอ | `Fd.flags` ใช้ร่วมกันระหว่าง dup/fork (O_NONBLOCK)
   - epoll แบบ edge: `news()` = มีข่าวกี่เรื่องแล้ว ของชนิดใหม่ที่รอได้ต้องเพิ่มที่ `events`, `news` และ `wake_at` (ถ้าตื่นเองตามเวลา)

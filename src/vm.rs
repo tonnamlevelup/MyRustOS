@@ -1090,11 +1090,22 @@ impl AddressSpace {
         }
     }
 
-    // mincore: หน้าไหนอยู่ใน RAM ตอนนี้ (1 = อยู่) None = มีช่วงที่ไม่ได้ขอไว้
-    pub fn resident(&self, start: u64, end: u64) -> Option<Vec<u8>> {
+    // ทั้งช่วงนี้ขอไว้แล้วไหม (ไม่มีช่องว่างตรงกลาง)
+    pub fn covers(&self, start: u64, end: u64) -> bool {
         let mut at = start;
         while at < end {
-            at = self.region_at(at)?.1.end;
+            match self.region_at(at) {
+                Some((_, r)) => at = r.end,
+                None => return false,
+            }
+        }
+        true
+    }
+
+    // mincore: หน้าไหนอยู่ใน RAM ตอนนี้ (1 = อยู่) None = มีช่วงที่ไม่ได้ขอไว้
+    pub fn resident(&self, start: u64, end: u64) -> Option<Vec<u8>> {
+        if !self.covers(start, end) {
+            return None;
         }
         let mut out = alloc::vec![0u8; ((end - start) / 4096) as usize];
         for (page, slot) in self.filled(start, end) {

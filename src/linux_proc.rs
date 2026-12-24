@@ -212,7 +212,7 @@ fn system(path: &str) -> Option<Node> {
     Some(Node::Text(match path {
         "" => return folder(&["fs", "kernel", "vm"], FOLDER),
         "kernel" => return folder(&["cap_last_cap", "hostname", "ngroups_max", "osrelease", "ostype", "overflowgid", "overflowuid", "pid_max", "threads-max"], FILE),
-        "vm" => return folder(&["max_map_count", "overcommit_memory", "swappiness"], FILE),
+        "vm" => return folder(&["max_map_count", "mmap_min_addr", "overcommit_memory", "swappiness"], FILE),
         "fs" => return folder(&["file-max", "nr_open", "pipe-max-size"], FILE),
         "kernel/hostname" => String::from("myos\n"),
         "kernel/ostype" => String::from("Linux\n"),
@@ -238,6 +238,7 @@ fn system(path: &str) -> Option<Node> {
         }
         "vm/overcommit_memory" => String::from("0\n"),
         "vm/max_map_count" => String::from("65530\n"),
+        "vm/mmap_min_addr" => format!("{}\n", crate::vm::LOW_START), // ต่ำกว่านี้ไม่มีโปรแกรมไหนขอได้จริง
         "vm/swappiness" => String::from("60\n"),
         "fs/file-max" => String::from("1000000\n"),
         "fs/nr_open" => format!("{}\n", MAX_FDS),

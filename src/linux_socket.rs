@@ -142,6 +142,17 @@ fn read_address(socket: &Socket, address: u64, length: u64) -> Result<(Ip, u16),
     }
 }
 
+// ปลายทางของ connect/sendto: UDP แบบ IPv6 รับที่อยู่แบบ IPv4 ตรง ๆ ได้ด้วย (glibc ใช้ลองว่าไปถึงที่อยู่ไหนบ้างก่อนเลือก)
+fn read_peer(socket: &Socket, address: u64, length: u64) -> Result<(Ip, u16), i64> {
+    if socket.six && socket.datagram && length >= 8 {
+        let b = user_slice(address, 8).ok_or(-EFAULT)?;
+        if u16_at(&b, 0) == Some(2) {
+            return Ok((Ip::V4([b[4], b[5], b[6], b[7]]), u16::from_be_bytes([b[2], b[3]])));
+        }
+    }
+    read_address(socket, address, length)
+}
+
 fn address_bytes(six: bool, (ip, port): (Ip, u16)) -> Vec<u8> {
     let mut b = alloc::vec![0u8; if six { 28 } else { 16 }];
     b[0] = if six { 10 } else { 2 };
@@ -310,7 +321,7 @@ fn connect(fd: u64, address: u64, length: u64) -> Result<i64, i64> {
         *socket.peer.lock() = None; // AF_UNSPEC = เลิกผูกกับปลายทาง
         return Ok(0);
     }
-    let (ip, port) = read_address(&socket, address, length)?;
+    let (ip, port) = read_peer(&socket, address, length)?;
     let ip = destination(ip);
     if socket.six && !ip.is_v6() && socket.only_six.load(Ordering::Relaxed) {
         return Err(-ENETUNREACH);
@@ -486,7 +497,7 @@ fn send(fd: u64, address: u64, length: u64, flags: u64, to: u64, to_length: u64)
         Any::Net(s) => s,
     };
     let data = user_slice(address, length.min(1 << 20)).ok_or(-EFAULT)?.to_vec();
-    let to = if to == 0 { None } else { Some(read_address(&socket, to, to_length)?) };
+    let to = if to == 0 { None } else { Some(read_peer(&socket, to, to_length)?) };
     Ok(send_bytes(fd, &socket, &data, flags, to))
 }
 
@@ -532,7 +543,7 @@ fn message(fd: u64, address: u64, flags: u64, sending: bool) -> Result<i64, i64>
     };
     if sending {
         let data = gather(&parts)?;
-        let to = if name == 0 || name_length == 0 { None } else { Some(read_address(&socket, name, name_length)?) };
+        let to = if name == 0 || name_length == 0 { None } else { Some(read_peer(&socket, name, name_length)?) };
         return Ok(send_bytes(fd, &socket, &data, flags, to));
     }
     let total: u64 = parts.iter().fold(0u64, |t, p| t.saturating_add(p.1)).min(1 << 20);

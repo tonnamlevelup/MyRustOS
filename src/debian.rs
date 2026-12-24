@@ -80,32 +80,66 @@ pub fn install(source: &str) -> Result<String, String> {
     }
 }
 
-const BRAVE_LIST: &str = "brave-browser-release.list";
+// ผู้ผลิตที่มีคลัง apt ของตัวเอง (โปรแกรมของเขาไม่อยู่ในคลังของ Debian)
+struct Maker {
+    package: &'static str,
+    name: &'static str,
+    key_from: &'static str, // กุญแจที่เขาเซ็นคลัง: จากเว็บของเขา ผ่าน HTTPS
+    key: &'static str,      // วางไว้ที่ไหนในห้อง
+    list: &'static str,     // ชื่อไฟล์ใน sources.list.d
+    source: &'static str,   // ที่อยู่ ชื่อชุด หมวด
+    with: &'static str,     // แพ็กเกจของ Debian ที่ควรมีคู่กัน
+}
+
+const MAKERS: [Maker; 2] = [
+    Maker {
+        package: "brave-browser",
+        name: "Brave",
+        key_from: "https://brave-browser-apt-release.s3.brave.com/brave-browser-archive-keyring.gpg",
+        key: "/usr/share/keyrings/brave-browser-archive-keyring.gpg",
+        list: "brave-browser-release.list",
+        source: "https://brave-browser-apt-release.s3.brave.com/ stable main",
+        with: "",
+    },
+    // https://code.claude.com/docs/en/setup : ทำงานกับโปรเจกต์ผ่าน git, เปิดหน้าล็อกอินด้วย xdg-open
+    Maker {
+        package: "claude-code",
+        name: "Claude Code",
+        key_from: "https://downloads.claude.ai/keys/claude-code.asc",
+        key: "/etc/apt/keyrings/claude-code.asc",
+        list: "claude-code.list",
+        source: "https://downloads.claude.ai/claude-code/apt/stable stable main",
+        with: " git xdg-utils",
+    },
+];
+
+fn maker(package: &str) -> Option<&'static Maker> {
+    MAKERS.iter().find(|m| m.package == package)
+}
 
 // ชื่อแพ็กเกจที่ปลอดภัยจะใส่ในบรรทัดคำสั่ง
 pub fn is_package(name: &str) -> bool {
     !name.is_empty() && name.len() < 80 && !name.starts_with('-') && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+-.".contains(&b))
 }
 
-// เตรียมก่อนติดตั้งแพ็กเกจนี้: ยังไม่มีห้อง Debian = สร้างให้, ผู้ผลิตมีคลังของตัวเอง (Brave) = เพิ่มคลังกับกุญแจของเขา
+// เตรียมก่อนติดตั้งแพ็กเกจนี้: ยังไม่มีห้อง Debian = สร้างให้, ผู้ผลิตมีคลังของตัวเอง (`MAKERS`) = เพิ่มคลังกับกุญแจของเขา
 // กุญแจมาจากเว็บของผู้ผลิตผ่าน HTTPS หลังจากนั้น apt ตรวจลายเซ็นของทุกไฟล์ด้วยกุญแจนี้
 pub fn prepare(package: &str) -> Result<String, String> {
     if !is_installed() {
         install("")?;
     }
-    if package == "brave-browser" {
-        const FROM: &str = "https://brave-browser-apt-release.s3.brave.com";
-        let key = format!("{}/usr/share/keyrings/brave-browser-archive-keyring.gpg", ROOT);
+    if let Some(m) = maker(package) {
+        let key = format!("{}{}", ROOT, m.key);
         if !FS.lock().exists(&key) {
-            let answer = crate::http::get(&format!("{}/brave-browser-archive-keyring.gpg", FROM))?;
+            let answer = crate::http::get(m.key_from)?;
             if answer.status != 200 || answer.body.is_empty() || answer.body.len() > 100_000 {
-                return Err(format!("the key of Brave could not be fetched ({} {})", answer.status, answer.reason));
+                return Err(format!("the key of {} could not be fetched ({} {})", m.name, answer.status, answer.reason));
             }
             fs::write_any(&key, &answer.body).map_err(text)?;
         }
-        let list = format!("deb [signed-by=/usr/share/keyrings/brave-browser-archive-keyring.gpg arch=amd64] {}/ stable main\n", FROM);
+        let list = format!("deb [signed-by={} arch=amd64] {}\n", m.key, m.source);
         // ยังไม่วางในรายชื่อคลังทันที: ห้องใหม่ยังไม่มีใบรับรอง https จะถามคลังนี้ไม่ได้ (get_line ย้ายไปเองหลังลงใบรับรอง)
-        fs::write_any(&format!("{}/etc/apt/{}", ROOT, BRAVE_LIST), list.as_bytes()).map_err(text)?;
+        fs::write_any(&format!("{}/etc/apt/{}", ROOT, m.list), list.as_bytes()).map_err(text)?;
     }
     Ok(String::new())
 }
@@ -113,11 +147,11 @@ pub fn prepare(package: &str) -> Result<String, String> {
 // บรรทัดที่ติดตั้งแพ็กเกจนี้ (รันใน bash ของห้อง) ฟอนต์ไทยไปด้วยเสมอ: ไม่มีแล้วเว็บไทยขึ้นเป็นกล่อง
 pub fn get_line(package: &str) -> String {
     let install = "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends";
-    let more = match package {
-        "brave-browser" => format!("{} ca-certificates && mv -f /etc/apt/{} /etc/apt/sources.list.d/ && apt-get update && ", install, BRAVE_LIST),
-        _ => String::new(),
+    let (more, with) = match maker(package) {
+        Some(m) => (format!("{} ca-certificates && mv -f /etc/apt/{} /etc/apt/sources.list.d/ && apt-get update && ", install, m.list), m.with),
+        None => (String::new(), ""),
     };
-    format!("apt-get update && {}{} ca-certificates fonts-tlwg-loma {}", more, install, package)
+    format!("apt-get update && {}{} ca-certificates fonts-tlwg-loma{} {}", more, install, with, package)
 }
 
 // ค่าในข้อความ JSON แบบง่าย: "ชื่อ":"ค่า" ตัวสุดท้ายหลังคำว่า after
