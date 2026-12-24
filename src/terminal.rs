@@ -394,6 +394,9 @@ impl Terminal {
     // desktop เรียกเป็นระยะ: งานไหนจบแล้ว แจ้งผล (คืน true ถ้ามีอะไรขึ้นจอ)
     pub fn poll_jobs(&mut self) -> bool {
         let mut printed = self.poll_program() | self.poll_password();
+        if self.waiting_password() {
+            return printed; // กำลังพิมพ์รหัสอยู่: ข่าวของงานอื่นรอก่อน ไม่งั้นทับบรรทัดที่ถามรหัส
+        }
         let mut i = 0;
         while i < self.jobs.len() {
             let (pid, _) = self.jobs[i];
@@ -459,12 +462,34 @@ impl Terminal {
                 return;
             }
             Key::Char('\u{8}') => {
-                text.pop();
+                if text.pop().is_some() {
+                    self.erase_star();
+                }
             }
-            Key::Char(c) if !c.is_control() && text.len() + c.len_utf8() <= users::MAX_PASSWORD => text.push(c),
+            Key::Char(c) if !c.is_control() && text.len() + c.len_utf8() <= users::MAX_PASSWORD => {
+                text.push(c);
+                self.put_char('*'); // เห็นว่าแป้นติด แต่ไม่เห็นว่าพิมพ์ตัวอะไร
+            }
             _ => {}
         }
         self.ask = Some((ask, text));
+    }
+
+    // ลบ * ตัวท้าย (รหัสยาวอาจล้นขึ้นแถวใหม่ไปแล้ว ตัวท้ายจึงอยู่แถวบน) ช่องที่ไม่ใช่ * ไม่แตะ
+    fn erase_star(&mut self) {
+        let last = if self.col > 0 {
+            Some((self.row, self.col - 1))
+        } else if self.row > 0 {
+            let row = self.row - 1;
+            (0..self.cols).rev().find(|&c| self.chars[row][c] != BLANK).map(|col| (row, col))
+        } else {
+            None
+        };
+        if let Some((row, col)) = last.filter(|&(r, c)| self.chars[r][c] == to_glyph('*')) {
+            self.chars[row][col] = BLANK;
+            self.row = row;
+            self.col = col;
+        }
     }
 
     // พิมพ์รหัสเสร็จแล้ว
