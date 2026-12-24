@@ -54,7 +54,7 @@ pub fn read_timer(fd: u64, timer: &SpinLock<Timer>, nonblocking: bool) -> Result
         if nonblocking {
             return Err(-EAGAIN);
         }
-        wait(seen, wake)?;
+        wait_on(seen, wake, tasks::bell(timer, 0))?;
     }
 }
 
@@ -112,7 +112,7 @@ fn set_timer(fd: u64, flags: u64, new: u64, old: u64) -> Result<i64, i64> {
     t.every = every;
     t.set = t.set.wrapping_add(1);
     drop(t);
-    tasks::notify_event(); // คนที่รออยู่ต้องคิดเวลาตื่นใหม่
+    tasks::ring(tasks::bell(Arc::as_ptr(&timer), 0)); // คนที่รออยู่ต้องคิดเวลาตื่นใหม่
     Ok(if old == 0 { 0 } else { put(old, &words(&before)) })
 }
 
@@ -732,7 +732,6 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> Op
                     close_fd(fd);
                 }
             }
-            tasks::notify_event();
             0
         }
         102 | 104..=108 | 113..=120 | 122 | 123 | 161 => return identity(number, a, b, c),

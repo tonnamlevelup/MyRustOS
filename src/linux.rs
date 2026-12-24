@@ -28,7 +28,7 @@ use crate::vm::{self, in_user, AddressSpace, Kind, Region, SharedMemory, Space, 
 use crate::spin::SpinLock;
 use crate::tasks::{self, Context, Exit};
 use alloc::format;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -135,6 +135,24 @@ struct Pipe {
     opened: [AtomicU32; 2], // ท่อมีชื่อ (FIFO): เคยมีคนเปิดฝั่งอ่าน/ฝั่งเขียนกี่ครั้ง
     arrived: AtomicU32,     // มีของเข้ามากี่ครั้ง / เขียนแล้วเต็มกี่ครั้ง (epoll แบบ edge)
     full: AtomicU32,
+    crowded: AtomicBool, // มีคนเขียนไม่ได้เพราะเต็ม: คนอ่านต้องสั่นกระดิ่งบอกเมื่อมีที่ว่าง
+}
+
+impl Pipe {
+    fn came(&self) -> tasks::Bells {
+        tasks::bell(self, 0)
+    }
+
+    fn room(&self) -> tasks::Bells {
+        tasks::bell(self, 1)
+    }
+
+    // เพิ่งเอาของออกไป
+    fn drained(&self) {
+        if self.crowded.swap(false, Ordering::SeqCst) {
+            tasks::ring(self.room());
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -368,6 +386,10 @@ fn line_flags(id: u32) -> u32 {
 
 // รอจนมีเหตุการณ์ใหม่ (seen = เลขที่จดไว้ก่อนเช็กเงื่อนไข) มี signal มา = เลิกรอ
 fn wait(seen: u64, until: u64) -> Result<(), i64> {
+    wait_on(seen, until, tasks::RARE)
+}
+
+fn wait_on(seen: u64, until: u64, bells: tasks::Bells) -> Result<(), i64> {
     if tasks::should_stop() {
         // คืนไปตามทางปกติให้ทุกอย่างที่ถืออยู่ถูกปล่อย (จบตรงนี้เลย = Arc ค้าง socket ไม่ถูกปิด) แล้ว system_call จบให้
         return Err(-EINTR);
@@ -375,7 +397,7 @@ fn wait(seen: u64, until: u64) -> Result<(), i64> {
     if deliverable() != 0 {
         return Err(-EINTR);
     }
-    tasks::wait_event(seen, until);
+    tasks::wait_on(seen, until, bells);
     Ok(())
 }
 
@@ -583,7 +605,12 @@ fn close_fd(fd: Fd) -> i64 {
         // เขียนกลับทุกครั้งที่มีใครปิด: โปรแกรมอื่นอาจกำลังจะอ่านไฟล์นี้ต่อ (echo a > f; cat f)
         Object::File(file) => return flush(&file),
         // ไม่มี fd ไหนถือแล้ว = วางสาย/เลิกฟังเดี๋ยวนี้ ไม่รอ Arc (thread ที่ถูกหยุดกลางคันอาจยังถือค้างอยู่)
-        Object::Socket(s) if s.opens.load(Ordering::SeqCst) == 0 => s.close(),
+        Object::Socket(s) if s.opens.load(Ordering::SeqCst) == 0 => {
+            s.close();
+            crate::net::poll();
+            tasks::ring(tasks::NET);
+        }
+        Object::PipeRead(p) | Object::PipeWrite(p) | Object::PipeBoth(p) => tasks::ring(tasks::both(p.came(), p.room())), // อีกฝั่งต้องรู้
         Object::Unix(s) => {
             if s.opens.load(Ordering::SeqCst) == 0 {
                 s.close();
@@ -591,7 +618,10 @@ fn close_fd(fd: Fd) -> i64 {
             drop(s);
             unix::collect();
         }
-        Object::Pty(p, _) => p.closed(),
+        Object::Pty(p, _) => {
+            p.closed();
+            tasks::notify_event();
+        }
         _ => {}
     }
     0
@@ -604,7 +634,6 @@ fn close_all(fds: Vec<Option<Fd>>) {
     for fd in fds.into_iter().flatten() {
         close_fd(fd);
     }
-    tasks::notify_event(); // ท่อที่ปิดไป: คนที่รออีกฝั่งต้องรู้
 }
 
 // โปรแกรม pid จบแล้วด้วยสถานะนี้: บอกแม่ และจัดการลูกที่เหลือ
@@ -643,6 +672,11 @@ fn finish(pid: u32, status: u32) {
 
 // โปรแกรมที่ตายโดยไม่ได้บอกเรา (page fault, ถูกสั่งหยุด): เก็บกวาดแทน
 fn sweep() {
+    static SWEPT: AtomicU64 = AtomicU64::new(0);
+    let ended = tasks::ended_count(); // อ่านก่อนดูรายชื่อ: จบเพิ่มระหว่างนั้นรอบหน้าดูใหม่
+    if SWEPT.swap(ended, Ordering::SeqCst) == ended {
+        return;
+    }
     let mut gone = Vec::new();
     for s in STATES.lock().iter_mut().filter(|s| s.ended.is_none() && !tasks::alive(s.pid)) {
         gone.push((s.pid, s.killed.unwrap_or(SIGSEGV), core::mem::take(&mut s.fds)));
@@ -651,6 +685,11 @@ fn sweep() {
         close_all(fds);
         finish(pid, status);
     }
+}
+
+// งาน keeper เรียกเป็นระยะ: โปรแกรมที่พังต้องวางสายที่ค้างอยู่ แม้ไม่มีใครเรียก system call
+pub fn tidy() {
+    sweep();
 }
 
 // จบโปรแกรมนี้ status แบบ wait4: รหัส << 8 หรือเลข signal
@@ -2134,7 +2173,7 @@ fn read_bytes(fd: u64, object: Object, out: &mut [u8], at: Option<u64>) -> i64 {
                         out[k..n].copy_from_slice(&two[..n - k]);
                         data.drain(..n);
                         drop(data);
-                        tasks::notify_event(); // มีที่ว่างให้คนเขียนแล้ว
+                        pipe.drained(); // มีที่ว่างให้คนเขียนแล้ว
                         return n as i64;
                     }
                 }
@@ -2148,7 +2187,7 @@ fn read_bytes(fd: u64, object: Object, out: &mut [u8], at: Option<u64>) -> i64 {
                 if nonblocking {
                     return -EAGAIN; // O_NONBLOCK
                 }
-                if let Err(e) = wait(seen, u64::MAX) {
+                if let Err(e) = wait_on(seen, u64::MAX, pipe.came()) {
                     return e;
                 }
             }
@@ -2226,7 +2265,7 @@ fn write_bytes(fd: u64, object: &Object, bytes: &[u8], at: Option<u64>) -> i64 {
                 e.0 = e.0.saturating_add(v).min(u64::MAX - 1);
                 e.2 = e.2.wrapping_add(1);
             }
-            tasks::notify_event();
+            tasks::ring(tasks::bell(Arc::as_ptr(e), 0));
             8
         }
         Object::Epoll(_) | Object::Timer(_) | Object::Signals(_) | Object::Process(_) => -EINVAL,
@@ -2248,12 +2287,15 @@ fn write_bytes(fd: u64, object: &Object, bytes: &[u8], at: Option<u64>) -> i64 {
                     let room = PIPE_ROOM.saturating_sub(data.len());
                     let n = if room < least { 0 } else { room.min(bytes.len() - sent) };
                     data.extend(&bytes[sent..sent + n]);
+                    if sent + n < bytes.len() {
+                        pipe.crowded.store(true, Ordering::SeqCst); // ยังถือกุญแจของท่ออยู่: คนอ่านรอบหน้าเห็นแน่
+                    }
                     n
                 };
                 sent += n;
                 if n > 0 {
                     pipe.arrived.fetch_add(1, Ordering::Relaxed);
-                    tasks::notify_event();
+                    tasks::ring(pipe.came());
                 }
                 if sent == bytes.len() || nonblocking && sent > 0 {
                     return sent as i64;
@@ -2262,7 +2304,7 @@ fn write_bytes(fd: u64, object: &Object, bytes: &[u8], at: Option<u64>) -> i64 {
                 if nonblocking {
                     return -EAGAIN;
                 }
-                if let Err(e) = wait(seen, u64::MAX) {
+                if let Err(e) = wait_on(seen, u64::MAX, pipe.room()) {
                     return if sent > 0 { sent as i64 } else { e };
                 }
             }
@@ -2713,7 +2755,6 @@ fn duplicate(old: u64, new: u64, flags: u64) -> i64 {
         socket::forget_fd(new);
         unlock_closed(&f.object.0);
         close_fd(f);
-        tasks::notify_event();
     }
     new as i64
 }
@@ -3052,10 +3093,7 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
             Some(fd) => {
                 socket::forget_fd(a);
                 unlock_closed(&fd.object.0);
-                let result = close_fd(fd); // socket: คนสุดท้ายที่ถืออยู่ = วางสาย
-                crate::net::poll();
-                tasks::notify_event();
-                result
+                close_fd(fd) // socket: คนสุดท้ายที่ถืออยู่ = วางสาย
             }
             None => -EBADF,
         },

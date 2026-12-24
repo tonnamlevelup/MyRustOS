@@ -15,6 +15,7 @@
 use crate::port::{inb, inw, outb, outl, read_words, write_words};
 use crate::spin::SpinLock;
 use alloc::boxed::Box;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 const DATA: u16 = 0x1F0;
 const SECTOR_COUNT: u16 = 0x1F2;
@@ -112,11 +113,21 @@ impl Dma {
         outl(self.port + 4, self.prdt.0.as_ptr() as u32);
         outb(self.port + 2, inb(self.port + 2) | 0b110); // เขียน 1 = ล้างธง "เสร็จ" กับ "ผิดพลาด"
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst); // ข้อมูลต้องอยู่ใน RAM จริงก่อนสั่งเริ่ม
+        crate::tasks::expect_disk();
         command()?;
         outb(self.port, direction | 1); // เริ่ม
         // บิต 0 ของสถานะ = กำลังขนอยู่ พอครบมันดับเอง แล้วค่อยถามผลจากดิสก์
         let mut status = inb(self.port + 2);
         let mut tries = 0;
+        if INTERRUPTS.load(Ordering::Relaxed) && crate::tasks::can_sleep() {
+            // หลับจนดิสก์เรียก: ถามสถานะทีหนึ่งใน QEMU แพงมาก และคอร์นี้เอาไปทำอย่างอื่นได้
+            let end = crate::pic::ticks() + 10 * crate::pic::TIMER_HZ;
+            while status & 0b11 == 0b01 && tries < TIMEOUT {
+                crate::tasks::wait_disk();
+                status = inb(self.port + 2);
+                tries = if crate::pic::ticks() < end { 0 } else { TIMEOUT };
+            }
+        }
         while status & 0b11 == 0b01 && tries < TIMEOUT {
             core::hint::spin_loop();
             status = inb(self.port + 2);
@@ -130,6 +141,14 @@ impl Dma {
         }
         result
     }
+}
+
+// ดิสก์ส่ง interrupt (IRQ 14) เมื่อทำเสร็จ ใช้เฉพาะดิสก์ที่ทำ DMA ได้
+pub static INTERRUPTS: AtomicBool = AtomicBool::new(false);
+
+pub fn handle_irq() {
+    inb(STATUS); // อ่านสถานะ = บอกดิสก์ว่ารับทราบแล้ว
+    crate::tasks::disk_done();
 }
 
 // หาดิสก์: ส่งคำสั่ง IDENTIFY ถ้ามีดิสก์ มันจะตอบข้อมูล 512 ไบต์ที่บอกขนาด ฯลฯ
@@ -163,6 +182,10 @@ pub fn detect() -> Option<AtaDisk> {
     // คำที่ 49 บิต 8 = ดิสก์ทำ DMA ได้
     let dma = if info[49] & 1 << 8 != 0 { Dma::find() } else { None };
     serial_println!("disk: IDE {}", if dma.is_some() { "with DMA" } else { "without DMA (slow)" });
+    if dma.is_some() {
+        INTERRUPTS.store(true, Ordering::Relaxed); // pic.rs เปิดสาย IRQ 14 ให้
+        outb(CONTROL, 0);
+    }
     Some(AtaDisk { sectors, dma: dma.map(SpinLock::new) })
 }
 
@@ -228,7 +251,14 @@ impl AtaDisk {
     pub fn flush(&self) -> Result<(), DiskError> {
         wait_not_busy()?;
         outb(DRIVE, 0xE0);
+        crate::tasks::expect_disk();
         outb(COMMAND, CMD_FLUSH);
+        if INTERRUPTS.load(Ordering::Relaxed) && crate::tasks::can_sleep() {
+            let end = crate::pic::ticks() + 30 * crate::pic::TIMER_HZ; // เทของที่ดิสก์พักไว้ทั้งหมด: อาจนาน
+            while inb(STATUS) & BUSY != 0 && crate::pic::ticks() < end {
+                crate::tasks::wait_disk();
+            }
+        }
         wait_not_busy()
     }
 

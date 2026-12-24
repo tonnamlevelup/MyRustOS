@@ -1124,7 +1124,7 @@ pub fn poll() {
         busy
     });
     if busy == Some(true) {
-        tasks::notify_event(); // โปรแกรมที่รอ socket อยู่มาดูได้แล้ว
+        tasks::ring(tasks::NET); // โปรแกรมที่รอ socket อยู่มาดูได้แล้ว
     }
 }
 

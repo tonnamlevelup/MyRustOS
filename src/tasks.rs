@@ -882,6 +882,18 @@ pub fn cpu_time(process: u32) -> u64 {
     }))
 }
 
+// thread ตัวนี้: (ชื่อ, สถานะ, เวลา CPU เป็นนาโนวินาที) สำหรับ /proc/PID/task/TID
+pub fn thread_info(id: u32) -> Option<(StrBuf<24>, State, u64)> {
+    with(|s| {
+        let me = s.current();
+        let running = tsc().wrapping_sub(s.cores[cpu_id()].since);
+        let at = s.slots[..s.top].iter().position(|t| t.id == id && t.state != State::Free)?;
+        let t = &s.slots[at];
+        Some((t.name, t.state, t.spent + if at == me { running } else { 0 }))
+    })
+    .map(|(name, state, spent)| (name, state, crate::pic::cycles_to_nanoseconds(spent)))
+}
+
 // ของ thread ที่เรียกอยู่ตัวเดียว
 pub fn thread_time() -> u64 {
     crate::pic::cycles_to_nanoseconds(with(|s| s.slots[s.current()].spent + tsc().wrapping_sub(s.cores[cpu_id()].since)))
@@ -906,18 +918,52 @@ pub fn clear_away(process: u32) {
 
 // ---------- รอเหตุการณ์ ----------
 // ใช้กับสิ่งที่ "ใครก็ทำให้เกิดได้": ท่อมีข้อมูล, ลูกจบ, มีคนกดแป้น คนรอจำเลขนับไว้ก่อนเช็กเงื่อนไข
-// ถ้าเลขเปลี่ยนระหว่างนั้นจะไม่หลับ จึงไม่มีทางพลาดเหตุการณ์ (หลับยาวสุด 50 ms เผื่อเหตุที่ไม่มีใครประกาศ เช่นโปรแกรมพัง)
+// ถ้าเลขเปลี่ยนระหว่างนั้นจะไม่หลับ จึงไม่มีทางพลาดเหตุการณ์
+//
+// กระดิ่ง 256 ใบ: ของที่ใช้บ่อย (ท่อ, unix socket, eventfd, นาฬิกา) มีใบของตัวเอง เลือกจากที่อยู่ของมัน คนรอบอกว่ารอใบไหนบ้าง
+// จึงปลุกเฉพาะคนที่เกี่ยว (บังเอิญได้ใบซ้ำกัน = ตื่นมาดูแล้วหลับต่อ ไม่ผิด) เดิมมีใบเดียวทั้งเครื่อง: Chromium ที่มีร้อย thread
+// ส่งข้อความหากันทีหนึ่ง ทุก thread ตื่นหมด  เรื่องที่นาน ๆ เกิดที (ลูกจบ, signal, เทอร์มินัล) ใช้ notify_event = ปลุกทุกคน
+pub type Bells = [u64; 4];
+const EVERY: Bells = [u64::MAX; 4];
+pub const NET: Bells = [1, 0, 0, 0]; // การ์ดเน็ต
+pub const DESK: Bells = [2, 0, 0, 0]; // desktop มีเรื่องให้งาน wayland
+pub const RARE: Bells = [4, 0, 0, 0]; // รอเรื่องที่ประกาศด้วย notify_event เท่านั้น
+
+// กระดิ่งของสิ่งนี้ part = คนละเรื่องของสิ่งเดียวกัน (0 = มีของมา, 1 = มีที่ว่าง)
+pub fn bell<T: ?Sized>(owner: *const T, part: u64) -> Bells {
+    let n = 3 + ((owner as *const u8 as u64 >> 3) + part).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(16) % 253;
+    let mut bells = [0; 4];
+    bells[n as usize / 64] = 1 << (n % 64);
+    bells
+}
+
+pub fn both(a: Bells, b: Bells) -> Bells {
+    [a[0] | b[0], a[1] | b[1], a[2] | b[2], a[3] | b[3]]
+}
+
 static EVENTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static EVENT_SLEEPERS: crate::spin::SpinLock<alloc::vec::Vec<u32>> = crate::spin::SpinLock::new(alloc::vec::Vec::new());
+static EVENT_SLEEPERS: crate::spin::SpinLock<alloc::vec::Vec<(u32, Bells)>> = crate::spin::SpinLock::new(alloc::vec::Vec::new());
+// โปรแกรมจบไปแล้วกี่ตัว (linux.rs ดูว่าต้องเก็บกวาดไหม)
+static ENDED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub fn ended_count() -> u64 {
+    ENDED.load(Ordering::Acquire)
+}
 
 pub fn event_count() -> u64 {
     EVENTS.load(Ordering::Acquire)
 }
 
 pub fn wait_event(seen: u64, until: u64) {
+    wait_on(seen, until, RARE);
+}
+
+pub fn wait_on(seen: u64, until: u64, bells: Bells) {
     let me = current_id();
-    EVENT_SLEEPERS.lock().push(me);
-    let wake = until.min(crate::pic::ticks() + 5);
+    EVENT_SLEEPERS.lock().push((me, bells));
+    // ตื่นเองเป็นระยะ เผื่อเหตุที่ไม่มีใครประกาศ (TCP หมดเวลา, โปรแกรมที่พัง)
+    let most = if bells[0] & (NET[0] | RARE[0]) != 0 { 5 } else { crate::pic::TIMER_HZ };
+    let wake = until.min(crate::pic::ticks() + most);
     block(|s| {
         let me = s.current();
         if s.slots[me].stop || EVENTS.load(Ordering::Acquire) != seen {
@@ -926,15 +972,25 @@ pub fn wait_event(seen: u64, until: u64) {
         s.slots[me].state = State::Sleeping(wake);
         true
     });
-    EVENT_SLEEPERS.lock().retain(|&id| id != me);
+    EVENT_SLEEPERS.lock().retain(|&(id, _)| id != me);
 }
 
 pub fn notify_event() {
+    ring(EVERY);
+}
+
+pub fn ring(bells: Bells) {
     EVENTS.fetch_add(1, Ordering::AcqRel);
-    let ids = core::mem::take(&mut *EVENT_SLEEPERS.lock());
-    if ids.is_empty() {
-        return;
-    }
+    let ids: alloc::vec::Vec<u32> = {
+        let mut sleepers = EVENT_SLEEPERS.lock();
+        let hit = |b: &Bells| bells == EVERY || b.iter().zip(&bells).any(|(a, b)| a & b != 0);
+        if !sleepers.iter().any(|(_, b)| hit(b)) {
+            return;
+        }
+        let ids = sleepers.iter().filter(|(_, b)| hit(b)).map(|s| s.0).collect();
+        sleepers.retain(|(_, b)| !hit(b));
+        ids
+    };
     with(|s| {
         let mut woken = 0;
         for slot in s.slots[..s.top].iter_mut() {
@@ -1250,6 +1306,7 @@ fn finish(exit: Exit, result: Option<String>) -> ! {
         }
         slot.result = result; // ย้าย String เข้าช่อง (ไม่ได้ขอ heap ใหม่)
         slot.state = State::Done(exit);
+        ENDED.fetch_add(1, Ordering::AcqRel);
         true
     });
     unreachable!("a finished task was scheduled again");
@@ -1631,6 +1688,7 @@ fn schedule(s: &mut Scheduler, cpu: usize, frame: &mut InterruptFrame, fx: *mut 
     // โปรแกรมผู้ใช้ที่ถูกสั่งหยุดและกำลังรันใน ring 3: หยุดได้ทันที (ไม่ได้ถือกุญแจของเคอร์เนลอยู่)
     if s.slots[me].user && s.slots[me].stop && frame.cs & 3 == 3 {
         s.slots[me].state = State::Done(Exit::Stopped);
+        ENDED.fetch_add(1, Ordering::AcqRel);
     }
 
     if event == Event::Timer {
@@ -1788,6 +1846,7 @@ fn mark_crashed(s: &mut Scheduler, reason: core::fmt::Arguments) -> bool {
     let _ = slot.note.write_fmt(reason);
     let (note, process) = (slot.note, slot.process);
     slot.state = State::Done(Exit::Crashed);
+    ENDED.fetch_add(1, Ordering::AcqRel);
     if process != 0 {
         // thread เดียวพัง หน่วยความจำที่ใช้ร่วมกันเชื่อไม่ได้แล้ว: ปิดทั้งโปรแกรม (Linux ก็ทำแบบนี้)
         if let Some(first) = s.slots.iter_mut().find(|t| t.id == process && t.state != State::Free) {
@@ -1827,6 +1886,52 @@ pub fn here() -> u64 {
     let rsp: u64;
     unsafe { asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags)) };
     rsp
+}
+
+// หลับได้ไหมตอนนี้ (ระบบหลายงานเริ่มแล้ว และไม่ได้ปิด interrupt อยู่)
+pub fn can_sleep() -> bool {
+    let flags: u64;
+    unsafe { asm!("pushfq", "pop {}", out(reg) flags) };
+    unsafe { (*(&raw const SCHEDULER)).running && flags & (1 << 9) != 0 }
+}
+
+// ---------- รอดิสก์ ----------
+// ดิสก์ทำงานเสร็จแล้วส่ง interrupt: งานที่รออยู่หลับได้จริง ไม่ต้องวนถามจนกินทั้งคอร์
+static DISK_DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static DISK_WAITER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+// เรียกก่อนสั่งดิสก์ (ถือกุญแจของดิสก์อยู่ จึงมีคนรอได้ทีละคน)
+pub fn expect_disk() {
+    if !can_sleep() {
+        return; // ตอนบูตยังไม่มีงานไหนให้ปลุก
+    }
+    DISK_WAITER.store(current_id(), Ordering::Release);
+    DISK_DONE.store(false, Ordering::Release);
+}
+
+// หลับจนดิสก์เรียก หรือครบ 2 tick (interrupt หายได้ในเครื่องแปลก ๆ คนเรียกต้องถามสถานะเองอีกที)
+pub fn wait_disk() {
+    let wake = crate::pic::ticks() + 2;
+    block(|s| {
+        if DISK_DONE.swap(false, Ordering::AcqRel) {
+            return false;
+        }
+        let me = s.current();
+        s.slots[me].state = State::Sleeping(wake);
+        true
+    });
+}
+
+// จาก interrupt ของดิสก์
+pub fn disk_done() {
+    DISK_DONE.store(true, Ordering::Release);
+    let id = DISK_WAITER.load(Ordering::Acquire);
+    with(|s| {
+        if let Some(slot) = s.slots[..s.top].iter_mut().find(|t| t.id == id && matches!(t.state, State::Sleeping(_))) {
+            slot.state = State::Ready;
+            s.kick(1);
+        }
+    });
 }
 
 // owner = rsp ของคนที่ถือกุญแจ: ถ้าเขารอ CPU อยู่ ยกให้เขาเลย ไม่ต้องรอให้วนถึง (เขาอาจเป็นงาน nice สูงที่แทบไม่ได้ CPU)

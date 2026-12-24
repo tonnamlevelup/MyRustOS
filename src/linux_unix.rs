@@ -87,6 +87,7 @@ struct Inner {
     mute: bool,  // ส่งไม่ได้แล้ว
     closed: bool,
     reset: bool, // อีกฝั่งปิดไปทั้งที่ยังอ่านของเราไม่หมด
+    crowded: bool, // มีคนส่งเข้ากล่องนี้ไม่ได้เพราะเต็ม: ตักออกเมื่อไรต้องสั่นกระดิ่งบอก
     me: Who,
     them: Option<Who>,
 }
@@ -185,7 +186,7 @@ impl Local {
             full: AtomicU32::new(0),
             timeouts: SpinLock::new([0; 2]),
             door: false,
-            inner: SpinLock::new(Inner { link: Link::New, name: None, peer: None, inbox: VecDeque::new(), bytes: 0, ended: false, mute: false, closed: false, reset: false, me: Who::me(), them: None }),
+            inner: SpinLock::new(Inner { link: Link::New, name: None, peer: None, inbox: VecDeque::new(), bytes: 0, ended: false, mute: false, closed: false, reset: false, crowded: false, me: Who::me(), them: None }),
         })
     }
 
@@ -250,7 +251,7 @@ impl Local {
     pub fn accept(&self, fd: u64) -> Result<Arc<Local>, i64> {
         let mut found = None;
         let limit = self.timeouts.lock()[0];
-        let r = until_ready(!nonblocking(fd), limit, || match &mut self.inner.lock().link {
+        let r = until_ready(!nonblocking(fd), limit, self.came(), || match &mut self.inner.lock().link {
             Link::Listening { waiting, .. } => {
                 found = waiting.pop_front();
                 found.as_ref().map(|_| 0)
@@ -258,7 +259,7 @@ impl Local {
             _ => Some(-EINVAL),
         });
         if let Some(s) = found {
-            tasks::notify_event(); // คนที่รอคิวเต็มอยู่
+            tasks::ring(self.room()); // คนที่รอคิวเต็มอยู่
             return Ok(s);
         }
         Err(r)
@@ -279,7 +280,7 @@ impl Local {
         let server = Local::new(self.kind);
         let me = Who::me();
         let limit = self.timeouts.lock()[1];
-        let r = until_ready(!nonblocking(fd), limit, || {
+        let r = until_ready(!nonblocking(fd), limit, target.room(), || {
             let mut there = target.inner.lock();
             let (name, owner, closed) = (there.name.clone(), there.me, there.closed);
             match &mut there.link {
@@ -308,7 +309,7 @@ impl Local {
         if target.door {
             wayland::wake();
         }
-        tasks::notify_event();
+        tasks::ring(target.came());
         Ok(())
     }
 
@@ -345,12 +346,12 @@ impl Local {
         let (inbox, ended) = {
             let mut i = self.inner.lock();
             i.bytes = 0;
+            if core::mem::take(&mut i.crowded) {
+                tasks::ring(self.room()); // มีที่ว่างให้ส่งต่อแล้ว
+            }
             (core::mem::take(&mut i.inbox), i.ended)
         };
         let (mut data, mut fds) = (Vec::new(), Vec::new());
-        if !inbox.is_empty() {
-            tasks::notify_event(); // มีที่ว่างให้ส่งต่อแล้ว
-        }
         for m in inbox {
             data.extend_from_slice(&m.data[m.taken..]);
             fds.extend(m.fds);
@@ -372,8 +373,9 @@ impl Local {
                     peer.arrived.fetch_add(1, Ordering::Relaxed);
                 }
             }
+            drop(i);
+            tasks::ring(peer.came());
         }
-        tasks::notify_event();
         match left {
             None => true,
             Some((_, fds)) => {
@@ -429,7 +431,7 @@ impl Local {
         let limit = self.timeouts.lock()[1];
         let mut sent = 0;
         loop {
-            let r = until_ready(block, limit, || {
+            let r = until_ready(block, limit, target.room(), || {
                 let mut there = target.inner.lock();
                 if there.closed || there.ended {
                     return Some(-EPIPE);
@@ -442,6 +444,7 @@ impl Local {
                 };
                 if !fits || there.inbox.len() >= MOST_MESSAGES {
                     self.full.fetch_add(1, Ordering::Relaxed);
+                    there.crowded = true;
                     return None;
                 }
                 let part = &data[sent..sent + n];
@@ -463,7 +466,7 @@ impl Local {
                     r => r,
                 };
             }
-            tasks::notify_event();
+            tasks::ring(target.came());
             sent += r as usize;
             if sent >= data.len() || !block {
                 return sent as i64;
@@ -479,8 +482,8 @@ impl Local {
         let stream = self.kind == Kind::Stream;
         let mut got = Got { data: Vec::new(), length: 0, fds: Vec::new(), who: None, from: None };
         loop {
-            let mut from_somebody = false;
-            let r = until_ready(block, limit, || {
+            let (mut from_somebody, mut waited_for) = (false, false);
+            let r = until_ready(block, limit, self.came(), || {
                 let mut guard = self.inner.lock();
                 let inner = &mut *guard;
                 if inner.inbox.is_empty() {
@@ -522,10 +525,11 @@ impl Local {
                         break;
                     }
                 }
+                waited_for = !peek && core::mem::take(&mut inner.crowded);
                 Some(0)
             });
-            if from_somebody && !peek {
-                tasks::notify_event(); // มีที่ว่างให้คนส่งแล้ว
+            if waited_for {
+                tasks::ring(self.room()); // มีที่ว่างให้คนส่งแล้ว
             }
             if r < 0 && got.length == 0 {
                 return Err(r);
@@ -548,14 +552,15 @@ impl Local {
             i.peer.as_ref().and_then(|p| p.upgrade())
         };
         self.arrived.fetch_add(1, Ordering::Relaxed);
+        tasks::ring(tasks::both(self.came(), self.room()));
         if let Some(peer) = peer.filter(|_| self.kind != Kind::Datagram) {
             let mut i = peer.inner.lock();
             i.ended |= how != 0;
             i.mute |= how != 1;
             drop(i);
             peer.arrived.fetch_add(1, Ordering::Relaxed);
+            tasks::ring(tasks::both(peer.came(), peer.room()));
         }
-        tasks::notify_event();
         Ok(())
     }
 
@@ -569,12 +574,14 @@ impl Local {
             i.bytes = 0;
             (core::mem::replace(&mut i.link, Link::New), core::mem::take(&mut i.inbox), i.peer.take())
         };
+        tasks::ring(tasks::both(self.came(), self.room()));
         if let Some(peer) = peer.and_then(|p| p.upgrade()).filter(|_| self.kind != Kind::Datagram) {
             let mut i = peer.inner.lock();
             (i.ended, i.mute) = (true, true);
             i.reset |= !inbox.is_empty();
             drop(i);
             peer.arrived.fetch_add(1, Ordering::Relaxed);
+            tasks::ring(tasks::both(peer.came(), peer.room()));
         }
         if let Link::Listening { waiting, .. } = link {
             waiting.iter().for_each(|s| s.close()); // โทรเข้ามาแล้วแต่ไม่มีใครรับ
@@ -604,6 +611,21 @@ impl Local {
         Ok(other.and_then(|o| o.inner.lock().name.clone()))
     }
 
+    // กระดิ่งของกล่องรับนี้: มีของมาถึง (หรือวางสาย) กับมีที่ว่าง (คนส่งรอใบนี้)
+    pub fn came(&self) -> tasks::Bells {
+        tasks::bell(self, 0)
+    }
+
+    pub fn room(&self) -> tasks::Bells {
+        tasks::bell(self, 1)
+    }
+
+    // ทุกอย่างที่ทำให้ events เปลี่ยน: ของเข้ากล่องเรา หรือกล่องของอีกฝั่งว่างลง
+    pub fn bells(&self) -> tasks::Bells {
+        let peer = self.inner.lock().peer.clone().and_then(|p| p.upgrade());
+        tasks::both(self.came(), peer.map_or([0; 4], |p| p.room()))
+    }
+
     pub fn events(&self) -> u16 {
         let (mut e, peer) = {
             let i = self.inner.lock();
@@ -618,7 +640,12 @@ impl Local {
             (e, i.peer.clone())
         };
         e |= match peer.and_then(|p| p.upgrade()) {
-            Some(p) => { let i = p.inner.lock(); if i.closed || i.bytes < ROOM / 2 && i.inbox.len() < MOST_MESSAGES { OUT } else { 0 } }
+            Some(p) => {
+                let mut i = p.inner.lock();
+                let free = i.closed || i.bytes < ROOM / 2 && i.inbox.len() < MOST_MESSAGES;
+                i.crowded |= !free;
+                if free { OUT } else { 0 }
+            }
             None => OUT,
         };
         e

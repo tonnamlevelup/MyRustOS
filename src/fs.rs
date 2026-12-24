@@ -17,7 +17,7 @@
 // - path ในเคอร์เนลเป็น path เต็มไม่มี / นำหน้า เช่น "docs/notes.txt" ("" = ราก)
 
 use crate::ext4::{self, Attr, Extent, Volume};
-use crate::spin::SpinLock;
+use crate::spin::{SleepLock, SpinLock};
 use crate::storage::Part;
 use crate::users::Cred;
 // alloc = ส่วนของไลบรารี Rust ที่ต้องใช้ heap (ไม่อยู่ใน core) ใช้ได้เพราะเรามี #[global_allocator] แล้ว
@@ -428,13 +428,22 @@ pub struct Name {
 }
 
 // ทำทีละคน: ใครเรียกระหว่างที่อีกงานกำลังบันทึก จะได้กลับมาเมื่อของทั้งหมดลงดิสก์แล้วจริง ๆ (power.rs อาศัยข้อนี้)
-static SAVING: SpinLock<()> = SpinLock::new(());
+static SAVING: SleepLock = SleepLock::new();
+static STARTED: AtomicU64 = AtomicU64::new(0); // เริ่มบันทึกไปกี่ครั้ง
+static SAVED: AtomicU64 = AtomicU64::new(0); // ครั้งล่าสุดที่ลงดิสก์ครบคือครั้งที่เท่าไร
 static RETRY: AtomicU64 = AtomicU64::new(0); // บันทึกไม่สำเร็จ: ลองใหม่เมื่อถึงเวลานี้
 
 // บันทึกเฉพาะสิ่งที่เปลี่ยน (งาน disksync เรียกทุก 0.2 วินาที ไม่มีอะไรเปลี่ยนก็จบทันที)
 pub fn sync() {
-    if crate::pic::ticks() >= RETRY.load(Ordering::Relaxed) {
-        save();
+    if crate::pic::ticks() < RETRY.load(Ordering::Relaxed) {
+        return;
+    }
+    // หลาย thread สั่งพร้อมกัน (ฐานข้อมูลทุกตัวใน Chromium): ใครได้คิวก่อนบันทึกให้ทุกคน
+    // การบันทึกที่ "เริ่ม" หลังเราเรียกมีของของเราครบแล้ว ไม่ต้องทำซ้ำ
+    let want = STARTED.load(Ordering::SeqCst) + 1;
+    let _saving = SAVING.lock();
+    if SAVED.load(Ordering::SeqCst) < want {
+        save_held();
     }
 }
 
@@ -445,6 +454,12 @@ pub fn save_now() -> bool {
 
 fn save() -> bool {
     let _saving = SAVING.lock();
+    save_held()
+}
+
+// ต้องถือ SAVING แล้ว
+fn save_held() -> bool {
+    let number = STARTED.fetch_add(1, Ordering::SeqCst) + 1;
     crate::vm::collect_written(); // สิ่งที่โปรแกรมเขียนผ่าน mmap ตั้งแต่ครั้งก่อน
     settle();
     let changes = FS.lock().snapshot();
@@ -469,6 +484,9 @@ fn save() -> bool {
         }
     }
     FS.lock().trim();
+    if good {
+        SAVED.store(number, Ordering::SeqCst);
+    }
     good
 }
 

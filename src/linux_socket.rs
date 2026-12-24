@@ -100,21 +100,24 @@ pub fn nonblocking(fd: u64) -> bool {
 }
 
 // ลองทำซ้ำจนได้คำตอบ ระหว่างนั้นหลับรอเหตุการณ์จากเน็ต
-pub fn until_ready(wait_ok: bool, limit: u64, mut attempt: impl FnMut() -> Option<i64>) -> i64 {
+// bells = กระดิ่งที่จะดังเมื่อควรลองใหม่ (NET = ถามการ์ดเน็ตเองด้วย)
+pub fn until_ready(wait_ok: bool, limit: u64, bells: tasks::Bells, mut attempt: impl FnMut() -> Option<i64>) -> i64 {
     let end = if limit == 0 { u64::MAX } else { ticks().saturating_add(limit) };
     loop {
         let seen = tasks::event_count();
         if let Some(result) = attempt() {
             return result;
         }
-        net::poll();
-        if let Some(result) = attempt() {
-            return result;
+        if bells == tasks::NET {
+            net::poll();
+            if let Some(result) = attempt() {
+                return result;
+            }
         }
         if !wait_ok || ticks() >= end {
             return -EAGAIN;
         }
-        if let Err(e) = wait(seen, end) {
+        if let Err(e) = wait_on(seen, end, bells) {
             return e;
         }
     }
@@ -275,7 +278,7 @@ fn accept(fd: u64, address: u64, length_at: u64, flags: u64) -> Result<i64, i64>
     let socket = socket_of(fd)?;
     let mut stream = None;
     let limit = socket.timeouts.lock()[0];
-    let r = until_ready(!nonblocking(fd), limit, || match &*socket.link.lock() {
+    let r = until_ready(!nonblocking(fd), limit, tasks::NET, || match &*socket.link.lock() {
         Link::Listening(l) => {
             stream = l.accept();
             stream.as_ref().map(|_| 0)
@@ -331,7 +334,7 @@ fn connect(fd: u64, address: u64, length: u64) -> Result<i64, i64> {
             _ => return Err(-EINVAL),
         }
     }
-    let r = until_ready(!nonblocking(fd), 0, || match &*socket.link.lock() {
+    let r = until_ready(!nonblocking(fd), 0, tasks::NET, || match &*socket.link.lock() {
         Link::Tcp(t) => {
             let r = t.ready();
             match r.error {
@@ -386,7 +389,7 @@ pub fn send_bytes(fd: u64, socket: &Socket, data: &[u8], flags: u64, to: Option<
     let limit = socket.timeouts.lock()[1];
     let mut sent = 0;
     loop {
-        let r = until_ready(block, limit, || match &*socket.link.lock() {
+        let r = until_ready(block, limit, tasks::NET, || match &*socket.link.lock() {
             Link::Tcp(t) => t.try_write(&data[sent..]).map(|r| r.map_or_else(|e| -error_number(e), |n| n as i64)),
             _ => Some(-ENOTCONN),
         });
@@ -420,7 +423,7 @@ pub fn receive_bytes(fd: u64, socket: &Socket, most: usize, flags: u64) -> Resul
     if socket.datagram {
         datagram_port(socket)?;
         let mut length = 0;
-        let r = until_ready(block, limit, || match &*socket.link.lock() {
+        let r = until_ready(block, limit, tasks::NET, || match &*socket.link.lock() {
             Link::Udp(u) => {
                 // ผูกกับปลายทางไว้ = ไม่รับของคนอื่น
                 let peer = *socket.peer.lock();
@@ -448,7 +451,7 @@ pub fn receive_bytes(fd: u64, socket: &Socket, most: usize, flags: u64) -> Resul
     loop {
         let room = most - data.len();
         let mut part = Vec::new();
-        let r = until_ready(block, limit, || match &*socket.link.lock() {
+        let r = until_ready(block, limit, tasks::NET, || match &*socket.link.lock() {
             Link::Tcp(t) => match t.try_read(room, peek)? {
                 Ok(bytes) => {
                     part = bytes;
@@ -788,7 +791,17 @@ pub const PEER_ENDED: u16 = 0x2000;
 // ของชิ้นนี้ตอนนี้ทำอะไรได้บ้าง
 fn events(object: &Object) -> u16 {
     let reading = |p: &Arc<Pipe>| if !p.data.lock().is_empty() { IN } else { 0 } | if p.writers.load(Ordering::SeqCst) == 0 && p.opened[1].load(Ordering::SeqCst) + (p.opened[0].load(Ordering::SeqCst) == 0) as u32 > 0 { HANG_UP } else { 0 };
-    let writing = |p: &Arc<Pipe>| if p.readers.load(Ordering::SeqCst) == 0 { FAILED } else if p.data.lock().len() < PIPE_ROOM - 4095 { OUT } else { 0 };
+    let writing = |p: &Arc<Pipe>| {
+        if p.readers.load(Ordering::SeqCst) == 0 {
+            return FAILED;
+        }
+        let data = p.data.lock();
+        if data.len() < PIPE_ROOM - 4095 {
+            return OUT;
+        }
+        p.crowded.store(true, Ordering::SeqCst); // คนถามกำลังจะหลับรอที่ว่าง
+        0
+    };
     match object {
         Object::Terminal(id) => OUT | if terminal_ready(*id) { IN } else { 0 },
         Object::PipeRead(p) => reading(p),
@@ -807,6 +820,26 @@ fn events(object: &Object) -> u16 {
         }
         _ => IN | OUT,
     }
+}
+
+// กระดิ่งที่ดังเมื่อ events ของชิ้นนี้อาจเปลี่ยน
+fn bells(object: &Object) -> tasks::Bells {
+    match object {
+        Object::PipeRead(p) => p.came(),
+        Object::PipeWrite(p) => p.room(),
+        Object::PipeBoth(p) => tasks::both(p.came(), p.room()),
+        Object::Unix(s) => s.bells(),
+        Object::Socket(_) => tasks::NET,
+        Object::Timer(t) => tasks::bell(Arc::as_ptr(t), 0),
+        Object::Event(e) => tasks::bell(Arc::as_ptr(e), 0),
+        Object::Epoll(l) => watched_bells(l),
+        _ => tasks::RARE,
+    }
+}
+
+fn watched_bells(list: &Arc<SpinLock<Vec<Watch>>>) -> tasks::Bells {
+    let watches = list.lock().clone();
+    watches.iter().filter(|w| w.events & 0xFFFF != 0).filter_map(|w| super::object(w.fd as u64)).fold(tasks::bell(Arc::as_ptr(list), 0), |all, o| tasks::both(all, bells(&o)))
 }
 
 // ของชิ้นนี้มี "ข่าว" ไปแล้วกี่เรื่อง: (มีของเข้ามากี่ครั้ง, เขียนแล้วเต็มกี่ครั้ง) None = ไม่ได้นับ
@@ -831,12 +864,16 @@ fn wait_for_any(list: &mut [(i32, u16, u16)], end: u64) -> i64 {
     loop {
         let seen = tasks::event_count();
         sweep();
-        net::poll();
+        let things: Vec<Option<Object>> = list.iter().map(|e| if e.0 < 0 { None } else { object(e.0 as u64) }).collect();
+        if things.iter().flatten().any(|o| matches!(o, Object::Socket(_))) {
+            net::poll(); // ถามการ์ดเน็ตแพง: เฉพาะคนที่รอเน็ต
+        }
         let mut ready = 0;
-        for (fd, wanted, answer) in list.iter_mut() {
-            *answer = match *fd {
-                ..0 => 0,
-                fd => object(fd as u64).map_or(INVALID, |o| events(&o) & (*wanted | FAILED | HANG_UP)),
+        for ((fd, wanted, answer), thing) in list.iter_mut().zip(&things) {
+            *answer = match thing {
+                _ if *fd < 0 => 0,
+                None => INVALID,
+                Some(o) => events(o) & (*wanted | FAILED | HANG_UP),
             };
             ready += (*answer != 0) as i64;
         }
@@ -844,8 +881,9 @@ fn wait_for_any(list: &mut [(i32, u16, u16)], end: u64) -> i64 {
             return ready;
         }
         // นาฬิกา (timerfd) ไม่มีใครปลุก: ตื่นเองตอนมันดัง
-        let alarm = list.iter().filter(|e| e.0 >= 0).filter_map(|e| object(e.0 as u64)).map(|o| wake_at(&o)).min().unwrap_or(u64::MAX);
-        if let Err(e) = wait(seen, end.min(alarm)) {
+        let alarm = things.iter().flatten().map(wake_at).min().unwrap_or(u64::MAX);
+        let bells = things.iter().flatten().fold([0; 4], |all, o| tasks::both(all, bells(o)));
+        if let Err(e) = wait_on(seen, end.min(alarm), bells) {
             return e;
         }
     }
@@ -985,6 +1023,15 @@ impl Watch {
     }
 }
 
+// inner เฝ้า target อยู่ไหม (ไม่ว่ากี่ทอด) ซ้อนลึกเกิน depth ก็นับว่าใช่
+fn leads_to(inner: &Arc<SpinLock<Vec<Watch>>>, target: &Arc<SpinLock<Vec<Watch>>>, depth: u32) -> bool {
+    if Arc::ptr_eq(inner, target) || depth == 0 {
+        return true;
+    }
+    let watches = inner.lock().clone();
+    watches.iter().any(|w| matches!(object(w.fd as u64), Some(Object::Epoll(l)) if leads_to(&l, target, depth - 1)))
+}
+
 fn epoll_control(epoll: u64, operation: u64, fd: u64, event: u64) -> i64 {
     let list = match object(epoll) {
         Some(Object::Epoll(l)) => l,
@@ -994,6 +1041,8 @@ fn epoll_control(epoll: u64, operation: u64, fd: u64, event: u64) -> i64 {
     match object(fd) {
         None => return -EBADF,
         Some(Object::File(_) | Object::Folder { .. }) => return -EPERM,
+        // epoll ที่เฝ้ากันเป็นวง: ถามไปไม่มีวันจบ
+        Some(Object::Epoll(inner)) if operation == 1 && leads_to(&inner, &list, 4) => return -40, // ELOOP
         _ => {}
     }
     let new = if operation == 2 {
@@ -1024,7 +1073,7 @@ fn epoll_control(epoll: u64, operation: u64, fd: u64, event: u64) -> i64 {
             _ => -EINVAL,
         }
     };
-    tasks::notify_event(); // thread อื่นอาจรอ epoll นี้อยู่
+    tasks::ring(tasks::bell(Arc::as_ptr(&list), 0)); // thread อื่นอาจรอ epoll นี้อยู่
     result
 }
 
@@ -1040,8 +1089,10 @@ fn epoll_wait(epoll: u64, out: u64, most: u64, end: u64) -> i64 {
     loop {
         let seen = tasks::event_count();
         sweep();
-        net::poll();
         let watches = list.lock().clone();
+        if watches.iter().any(|w| matches!(object(w.fd as u64), Some(Object::Socket(_)))) {
+            net::poll();
+        }
         let mut bytes = Vec::new();
         let mut hits = Vec::new();
         let mut alarm = u64::MAX;
@@ -1086,7 +1137,7 @@ fn epoll_wait(epoll: u64, out: u64, most: u64, end: u64) -> i64 {
         if ticks() >= end {
             return 0;
         }
-        if let Err(e) = wait(seen, end.min(alarm)) {
+        if let Err(e) = wait_on(seen, end.min(alarm), watched_bells(&list)) {
             return e;
         }
     }
@@ -1105,7 +1156,7 @@ pub fn forget_fd(fd: u64) {
 // eventfd: ตัวนับที่ปลุกคนรอได้ (ค่า, แบบลดทีละหนึ่ง)
 pub fn event_read(fd: u64, event: &SpinLock<(u64, bool, u32)>) -> Result<u64, i64> {
     let mut value = 0;
-    let r = until_ready(!nonblocking(fd), 0, || {
+    let r = until_ready(!nonblocking(fd), 0, tasks::bell(event, 0), || {
         let mut e = event.lock();
         if e.0 == 0 {
             return None;

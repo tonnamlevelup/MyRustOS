@@ -1479,6 +1479,7 @@ pub fn keeper() -> ! {
             tasks::reap();
             reclaim(low / 2);
         }
+        crate::linux::tidy();
         tasks::sleep(5);
     }
 }

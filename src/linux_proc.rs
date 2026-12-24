@@ -335,7 +335,22 @@ fn of_process(pid: u32, path: &str) -> Option<Node> {
             }
             let (thread, inner) = rest.split_once('/').unwrap_or((rest, ""));
             let thread: u32 = thread.parse().ok()?;
-            return if threads.contains(&thread) && !inner.starts_with("task") { of_process(pid, inner) } else { None };
+            if !threads.contains(&thread) || inner.starts_with("task") {
+                return None;
+            }
+            // ของ thread เอง: ชื่อ สถานะ เวลา CPU (top -H, ps -L) ที่เหลือเหมือนกันทั้งโปรแกรม
+            if let ("stat" | "comm", Some((name, state, time))) = (inner, tasks::thread_info(thread)) {
+                if inner == "comm" {
+                    return Some(Node::Text(format!("{}\n", name.as_str())));
+                }
+                let Some(Node::Text(whole)) = of_process(pid, "stat") else { return None };
+                let mut fields: Vec<&str> = whole.rsplit_once(") ")?.1.split(' ').collect();
+                let time = format!("{}", time / (1_000_000_000 / TIMER_HZ));
+                fields[0] = match state { tasks::State::Ready => "R", tasks::State::Done(_) => "Z", _ => "S" };
+                fields[11] = &time;
+                return Some(Node::Text(format!("{} ({}) {}", thread, name.as_str(), fields.join(" "))));
+            }
+            return of_process(pid, inner);
         }
         "exe" if mine && rest.is_empty() => return Some(place(&about?.exe)),
         "cwd" if mine && rest.is_empty() => return Some(place(&about?.cwd)),

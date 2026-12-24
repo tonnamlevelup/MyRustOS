@@ -11,7 +11,7 @@ use crate::ata::AtaDisk;
 pub use crate::ata::{DiskError, SECTOR_SIZE};
 use crate::nvme::NvmeDisk;
 use crate::usb_storage::UsbDisk;
-use crate::spin::SpinLock;
+use crate::spin::{SleepLock, SpinLock};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 // ดิสก์ลูกเดียวกันอาจถูกใช้สองที่พร้อมกัน (storage.rs เก็บไฟล์ของเรา + fat.rs อ่าน USB พาร์ทิชันอื่น)
 // จึงแชร์ด้วย Arc (นับคนถือ) และให้คำสั่งดิสก์ทุกคำสั่งในเครื่องทำทีละคำสั่งผ่านกุญแจนี้ (NVMe มีกุญแจของตัวเอง ไม่ต้องรอดิสก์ช้า)
-static IO: SpinLock<()> = SpinLock::new(());
+static IO: SleepLock = SleepLock::new();
 
 // ดิสก์ทุกลูกที่เจอตอนบูต
 pub static DISKS: SpinLock<Vec<Arc<Disk>>> = SpinLock::new(Vec::new());

@@ -562,7 +562,7 @@ pub fn take_change(id: u32, hidden: bool, place: Rect) -> Option<Change> {
         }
     });
     if wake {
-        crate::tasks::notify_event();
+        crate::tasks::ring(crate::tasks::DESK);
     }
     change
 }
@@ -583,7 +583,7 @@ pub fn push(id: u32, event: Event) {
         add_event(s, event);
         s.raw
     }) == Some(true) {
-        crate::tasks::notify_event(); // งาน wayland หลับรออยู่
+        crate::tasks::ring(crate::tasks::DESK); // งาน wayland หลับรออยู่
     }
 }
 

@@ -122,7 +122,7 @@ pub fn wake() {
             None => RUNNING.store(false, Ordering::SeqCst),
         }
     }
-    tasks::notify_event();
+    tasks::ring(tasks::DESK);
 }
 
 // ผู้ใช้ออกจากระบบ: ตัดทุกสาย
@@ -130,7 +130,7 @@ pub fn log_out() {
     USER.store(u32::MAX, Ordering::SeqCst);
     if RUNNING.load(Ordering::SeqCst) {
         LOG_OUT.store(true, Ordering::SeqCst);
-        tasks::notify_event();
+        tasks::ring(tasks::DESK);
     }
 }
 
@@ -176,7 +176,8 @@ fn serve() -> String {
             }
         }
         let soon = clients.iter().any(|c| c.waiting_for_frame());
-        tasks::wait_event(seen, if soon { ticks() + 1 } else { u64::MAX });
+        let bells = clients.iter().map(|c| c.bells()).chain(doors.iter().map(|d| d.came())).fold(tasks::DESK, tasks::both);
+        tasks::wait_on(seen, if soon { ticks() + 1 } else { u64::MAX }, bells);
     }
 }
 
@@ -512,6 +513,11 @@ fn next_serial() -> u32 {
 }
 
 impl Client {
+    // เรื่องที่งานนี้ต้องตื่นมาดู: โปรแกรมส่งอะไรมา หรือข้อความที่คัดลอกกำลังทยอยมา
+    fn bells(&self) -> tasks::Bells {
+        tasks::both(self.socket.came(), self.reading.as_ref().map_or([0; 4], |r| r.0.came()))
+    }
+
     fn new(socket: Arc<Local>, who: Who) -> Client {
         Client {
             socket,
@@ -1962,7 +1968,7 @@ impl Client {
         if let Some((pipe, text)) = &mut self.reading {
             let part: Vec<u8> = pipe.data.lock().drain(..).collect();
             if !part.is_empty() {
-                tasks::notify_event();
+                pipe.drained();
             }
             text.extend(part);
             let done = pipe.writers.load(Ordering::SeqCst) == 0 && pipe.data.lock().is_empty() && self.out_fds.is_empty();
@@ -2113,6 +2119,7 @@ fn paste(fd: Fd, text: String) {
         Object::PipeWrite(p) => {
             p.data.lock().extend(text.as_bytes());
             p.arrived.fetch_add(1, Ordering::Relaxed);
+            tasks::ring(p.came());
         }
         Object::Unix(s) => {
             s.give(text.into_bytes(), Vec::new());

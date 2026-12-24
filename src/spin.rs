@@ -80,6 +80,43 @@ impl<T> SpinLock<T> {
     }
 }
 
+// กุญแจแบบหลับรอ: ใช้กับงานที่ถือนานเป็นมิลลิวินาที (อ่านเขียนดิสก์) คนรอหลับจริง ไม่วนกิน CPU
+pub struct SleepLock {
+    held: AtomicBool,
+}
+
+pub struct SleepGuard<'a>(&'a SleepLock);
+
+impl SleepLock {
+    pub const fn new() -> SleepLock {
+        SleepLock { held: AtomicBool::new(false) }
+    }
+
+    pub fn lock(&self) -> SleepGuard<'_> {
+        loop {
+            let seen = crate::tasks::event_count(); // ก่อนลอง: ปล่อยระหว่างนั้นก็ไม่พลาด
+            if self.held.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+                return SleepGuard(self);
+            }
+            if crate::tasks::can_sleep() {
+                crate::tasks::wait_on(seen, u64::MAX, crate::tasks::bell(self, 0));
+                if crate::tasks::should_stop() {
+                    crate::tasks::yield_now(); // งานที่ถูกสั่งหยุดหลับไม่ได้ แต่ยังต้องรอให้ได้กุญแจ
+                }
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+    }
+}
+
+impl Drop for SleepGuard<'_> {
+    fn drop(&mut self) {
+        self.0.held.store(false, Ordering::Release);
+        crate::tasks::ring(crate::tasks::bell(self.0, 0));
+    }
+}
+
 pub struct SpinLockGuard<'a, T> {
     lock: &'a SpinLock<T>,
 }

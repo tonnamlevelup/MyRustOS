@@ -52,7 +52,8 @@ pub fn init() {
     // master: เปิด IRQ 0 (timer), 1 (keyboard), 2 (สายไป slave) → 1111_1000
     // slave: เปิดเฉพาะ IRQ 12 (เมาส์) ซึ่งเป็นบิต 4 ของ slave → 1110_1111
     outb(MASTER_DATA, 0b1111_1000);
-    outb(SLAVE_DATA, 0b1110_1111);
+    let disk = crate::ata::INTERRUPTS.load(Ordering::Relaxed); // IRQ 14 = ดิสก์ IDE ช่องแรก
+    outb(SLAVE_DATA, if disk { 0b1010_1111 } else { 0b1110_1111 });
 
     // ตั้ง PIT ช่อง 0: โหมด 3 (คลื่นสี่เหลี่ยม) ส่งตัวหารทีละไบต์ (ล่างก่อนบน)
     let divisor = PIT_FREQUENCY / TIMER_HZ;
@@ -91,6 +92,7 @@ pub fn handle_irq(irq: u8) {
             TICKS.fetch_add(1, Ordering::Release);
         }
         1 | 12 => crate::ps2::handle_irq(),
+        14 => crate::ata::handle_irq(),
         _ => {}
     }
 
