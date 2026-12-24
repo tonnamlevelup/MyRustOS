@@ -80,6 +80,8 @@ pub fn install(source: &str) -> Result<String, String> {
     }
 }
 
+const BRAVE_LIST: &str = "brave-browser-release.list";
+
 // ชื่อแพ็กเกจที่ปลอดภัยจะใส่ในบรรทัดคำสั่ง
 pub fn is_package(name: &str) -> bool {
     !name.is_empty() && name.len() < 80 && !name.starts_with('-') && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+-.".contains(&b))
@@ -102,14 +104,20 @@ pub fn prepare(package: &str) -> Result<String, String> {
             fs::write_any(&key, &answer.body).map_err(text)?;
         }
         let list = format!("deb [signed-by=/usr/share/keyrings/brave-browser-archive-keyring.gpg arch=amd64] {}/ stable main\n", FROM);
-        fs::write_any(&format!("{}/etc/apt/sources.list.d/brave-browser-release.list", ROOT), list.as_bytes()).map_err(text)?;
+        // ยังไม่วางในรายชื่อคลังทันที: ห้องใหม่ยังไม่มีใบรับรอง https จะถามคลังนี้ไม่ได้ (get_line ย้ายไปเองหลังลงใบรับรอง)
+        fs::write_any(&format!("{}/etc/apt/{}", ROOT, BRAVE_LIST), list.as_bytes()).map_err(text)?;
     }
     Ok(String::new())
 }
 
 // บรรทัดที่ติดตั้งแพ็กเกจนี้ (รันใน bash ของห้อง) ฟอนต์ไทยไปด้วยเสมอ: ไม่มีแล้วเว็บไทยขึ้นเป็นกล่อง
 pub fn get_line(package: &str) -> String {
-    format!("apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates fonts-tlwg-loma {}", package)
+    let install = "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends";
+    let more = match package {
+        "brave-browser" => format!("{} ca-certificates && mv -f /etc/apt/{} /etc/apt/sources.list.d/ && apt-get update && ", install, BRAVE_LIST),
+        _ => String::new(),
+    };
+    format!("apt-get update && {}{} ca-certificates fonts-tlwg-loma {}", more, install, package)
 }
 
 // ค่าในข้อความ JSON แบบง่าย: "ชื่อ":"ค่า" ตัวสุดท้ายหลังคำว่า after

@@ -1091,7 +1091,7 @@ impl Terminal {
         }
         let rest = crate::process::take_output(pid); // ข้อความที่พิมพ์ก่อนจบพอดี
         self.program_text(&rest);
-        crate::process::forget(pid);
+        crate::process::forget(pid, false);
         let (_, name) = self.foreground.take().unwrap();
         // โปรแกรมอาจจบโดยไม่คืนจอ (พัง ถูกหยุด)
         self.escape.clear();
@@ -3023,7 +3023,7 @@ impl Drop for Terminal {
         }
         if let Some((pid, _)) = self.foreground {
             tasks::detach(pid); // ปิด terminal = หยุดโปรแกรมด้วย
-            crate::process::forget(pid);
+            crate::process::forget(pid, true);
         }
     }
 }

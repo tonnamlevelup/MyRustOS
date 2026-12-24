@@ -720,8 +720,10 @@ fn leave(status: u32) -> ! {
     tasks::end_process(if status & 0x7F != 0 { 128 + (status & 0x7F) as i32 } else { (status >> 8 & 0xFF) as i32 })
 }
 
-// terminal เลิกใช้โปรแกรม pid แล้ว (จบ หรือปิดหน้าต่าง): ปิดทุกตัวที่มันเปิดไว้ด้วย
-pub fn forget(pid: u32) {
+// terminal เลิกใช้โปรแกรม pid แล้ว
+// closing = ปิดหน้าต่าง: ทุกตัวที่มันเปิดไว้จบด้วย | จบเอง: ตัวที่ยังทำงานอยู่อยู่ต่อแบบ Linux
+// ("brave-browser &" หรือตัวเปิดที่แตกลูกแล้วออก) สิ่งที่มันพิมพ์หลังจากนี้ทิ้งไป (write_bytes)
+pub fn forget(pid: u32, closing: bool) {
     if !TERMINALS.lock().iter().any(|t| t.id == pid) {
         return;
     }
@@ -731,7 +733,7 @@ pub fn forget(pid: u32) {
         let mut all = STATES.lock();
         let mut i = 0;
         while i < all.len() {
-            if all[i].terminal == pid && (all[i].session == pid || all[i].ended.is_some()) { gone.push(all.swap_remove(i)) } else { i += 1 }
+            if all[i].terminal == pid && (closing && all[i].session == pid || all[i].ended.is_some()) { gone.push(all.swap_remove(i)) } else { i += 1 }
         }
     }
     TERMINALS.lock().retain(|t| t.id != pid);
@@ -2306,7 +2308,7 @@ fn write_bytes(fd: u64, object: &Object, bytes: &[u8], at: Option<u64>) -> i64 {
     match object {
         Object::Terminal(id) => {
             if terminal(*id, |_| ()).is_none() {
-                return -5; // EIO
+                return if state(|s| s.session == *id) { bytes.len() as i64 } else { -5 }; // -5 = EIO
             }
             // OPOST + ONLCR: โปรแกรมทั่วไปพิมพ์แค่ \n เคอร์เนลเติม "กลับต้นบรรทัด" ให้ โปรแกรมเต็มจอปิดไว้แล้วสั่งเอง
             let settings = terminal(*id, |t| u32_at(&t.settings, 4).unwrap_or(5)).unwrap_or(5);

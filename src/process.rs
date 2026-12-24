@@ -191,8 +191,9 @@ pub fn try_keys(pid: u32, buffer: &mut [u8]) -> Option<i64> {
     (n > 0).then_some(n as i64)
 }
 
-pub fn forget(pid: u32) {
-    crate::linux::forget(pid);
+// closing = หน้าต่างที่สั่งมันถูกปิด (ไม่ใช่มันจบเอง)
+pub fn forget(pid: u32, closing: bool) {
+    crate::linux::forget(pid, closing);
     crate::audio::forget(pid);
     crate::media::forget(pid);
     crate::usergfx::forget(pid);
