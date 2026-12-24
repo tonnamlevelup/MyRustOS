@@ -113,7 +113,7 @@ Background jobs (run while you keep working):
 Disks: df, mount (USB/FAT disks are in /mnt, read-only), mount -w NAME (allow writing)
   swapon, swapoff   the part of memory that is on the disk (/swapfile)
   osupdate          is there a newer My Rust OS?  sudo osupdate install | remove
-  debian [COMMAND]  real Debian programs: sudo debian install, then sudo apt install NAME
+  debian [COMMAND]  real Debian programs: sudo debian get NAME, or sudo apt install NAME
   growdisk (use the free space after the end), cryptdisk (is the disk encrypted?)
   quota, repquota, setquota NAME SIZE [FILES]   how much disk a user may use
 Sound: play FILE.wav/.flac/.mp3/.m4a/.mp4, play [NOTES] (play C D E F G:2 - C5), beep [HZ] [MS], volume [0-100|mute]
