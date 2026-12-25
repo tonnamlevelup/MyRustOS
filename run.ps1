@@ -89,7 +89,10 @@ $common = @("-smp", $cores, "-accel", "whpx", "-accel", "tcg", "-cdrom", $iso,
     "-audiodev", "dsound,id=snd0,timer-period=1000", "-device", "intel-hda", "-device", "hda-output,audiodev=snd0")
 $card = @("-display", "sdl,gl=on", "-vga", "none", "-device", "virtio-vga-gl,id=card,max_outputs=2,xres=1920,yres=1080",
     "-device", "virtio-tablet-pci,display=card,head=0", "-device", "virtio-tablet-pci,display=card,head=1",
-    "-chardev", "wctablet,id=first", "-monitor", "stdio")
+    "-chardev", "wctablet,id=first", "-monitor", "stdio",
+    # QEMU shows the text of the serial port in a hidden window of its own, drawn with OpenGL by another thread. That spoils
+    # the 3D card ("vrend_check_no_error ... Unknown 1281", then the CPU has to draw the desktop) or freezes QEMU: throw it away
+    "-serial", "null")
 if (-not $Simple) {
     $start = Get-Date
     $info = New-Object Diagnostics.ProcessStartInfo $qemu
