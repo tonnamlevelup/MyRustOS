@@ -55,6 +55,10 @@ const DOCK_SPLIT: i32 = 14; // ช่องที่มีเส้นคั่�
 const DOCK_ICON: i32 = 44;
 const DOCK_PAD: i32 = 8; // ช่องว่างรอบไอคอนใน Dock
 const DOCK_STEP: i32 = DOCK_ICON + 8; // ระยะจากไอคอนหนึ่งถึงไอคอนถัดไป
+const DOCK_HELD: i32 = 52; // ไอคอนแอปที่กำลังลากอยู่
+const DOCK_PULL: i32 = 46; // ลากขึ้นเหนือ Dock เกินเท่านี้ = เอาออก
+const DOCK_GLIDE: i32 = 14; // ไอคอนเลื่อนหลีกทางกัน: จาก 256 ถึง 0 ลดทีละเท่านี้ต่อ tick (~0.18 วินาที)
+const FLIGHT_STEP: i32 = 18; // ไอคอนที่ปล่อยแล้วบินไปที่ของมัน (~0.14 วินาที)
 const TITLE_HEIGHT: i32 = 32;
 const BORDER: i32 = 1;
 const CAPTION_W: i32 = 20; // ปุ่มกลมแดง เหลือง เขียว มุมซ้ายบนแบบ macOS ห่างกันปุ่มละ 20 พิกเซล
@@ -382,6 +386,9 @@ enum Drag {
     Icon { index: usize, offset_x: i32, offset_y: i32, start_x: i32, start_y: i32, ghost: Rect },
     // ลากแถวในแอป Files (หน้าต่าง slot แถวที่ row) ghost = ป้ายชื่อที่ลอยตามเมาส์
     Row { slot: usize, row: usize, start_x: i32, start_y: i32, ghost: Rect },
+    // กดไอคอนแอปใน Dock (หรือในเมนูแอป: from_menu) ปล่อยเลย = เปิด ลาก = ย้าย/ใส่/เอาออกจาก Dock
+    // home = กรอบที่หยิบมา, ghost = ไอคอนที่ลอยตามเมาส์ (ว่าง = ยังไม่ขยับพอจะนับว่าลาก)
+    App { kind: AppKind, home: Rect, start_x: i32, start_y: i32, from_menu: bool, ghost: Rect },
     // ลากกรอบเลือกไอคอนบนพื้นหลัง (กรอบ = จากจุดเริ่มถึงเมาส์)
     Band { start_x: i32, start_y: i32, rect: Rect },
     // ลากเลือกข้อความใน Text Editor / Terminal
@@ -466,16 +473,41 @@ struct DesktopIcon {
     is_dir: bool,
 }
 
-// แอปที่ปักไว้ใน Dock (หน้าต่างของแอปอื่นที่เปิดอยู่ต่อท้ายให้เอง)
-const DOCK_APPS: [AppKind; 7] = [
-    AppKind::Files,
-    AppKind::Terminal,
-    AppKind::NetSurf,
-    AppKind::Editor,
-    AppKind::Store,
-    AppKind::TaskManager,
-    AppKind::Settings,
+// แอปที่มากับ OS กับชื่อที่ใช้จำใน dock.cfg (แอปที่ติดตั้งเพิ่มดูที่ Desktop::dock_name)
+const DOCK_NAMES: [(&str, AppKind); 7] = [
+    ("files", AppKind::Files),
+    ("terminal", AppKind::Terminal),
+    ("netsurf", AppKind::NetSurf),
+    ("editor", AppKind::Editor),
+    ("store", AppKind::Store),
+    ("tasks", AppKind::TaskManager),
+    ("settings", AppKind::Settings),
 ];
+
+// ของใน Dock อยู่ตรงไหนบ้าง (หรือเลื่อนไปจากที่จริงกี่จุด ระหว่างที่กำลังเลื่อนหลีกทางกัน)
+#[derive(Default, PartialEq)]
+struct DockPlaces {
+    left: i32,
+    right: i32,
+    icons: Vec<(AppKind, i32)>,
+    ends: (i32, i32), // ปุ่มเมนูแอป, ถังขยะ
+}
+
+// ไอคอนที่เพิ่งปล่อยจากมือ กำลังบินไปที่ของมัน
+struct Flight {
+    kind: AppKind,
+    from: Rect,
+    at: Rect, // อยู่ตรงไหนตอนนี้ (คำนวณก่อนวาด: ทุกคอร์ที่ช่วยกันวาดต้องเห็นตรงกัน)
+    left: i32, // 256 → 0
+    to: Landing,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Landing {
+    Dock,       // ลงช่องของมันใน Dock
+    Away,       // เอาออกแล้ว: หดหายไปตรงนั้น
+    Back(Rect), // กลับไปที่เมนูแอป
+}
 
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
@@ -529,6 +561,8 @@ enum MenuCmd {
     Focus(usize),        // ยกหน้าต่างนี้ขึ้นมา (เมนูของไอคอนใน Dock)
     NewWindow(AppKind),
     Quit(AppKind),       // ปิดทุกหน้าต่างของแอปนี้
+    DockAdd(AppKind),
+    DockRemove(AppKind),
     CancelDownload(u32),
     OpenDownloads,
     Label,     // หัวเมนู กดไม่ได้
@@ -600,6 +634,13 @@ pub struct Desktop {
     anim: Option<Anim>,
     wobbles: Vec<Wobble>, // หน้าต่างที่กำลังแกว่งจากการลาก
     meter: Meter,
+    dock: crate::dock::Dock,  // รายชื่อที่ผู้ใช้คนนี้ปักไว้
+    pinned: Vec<AppKind>,     // รายชื่อเดียวกัน เฉพาะตัวที่ติดตั้งอยู่จริง (หาไว้ก่อน ตอนวาดไม่ต้องล็อกตารางไหน)
+    dock_goal: DockPlaces,    // ที่ของทุกอย่างใน Dock เมื่อหยุดเลื่อนแล้ว
+    dock_shift: DockPlaces,   // ตอนเริ่มเลื่อนอยู่ห่างจากที่นั้นเท่าไร
+    dock_new: Vec<AppKind>,   // ตัวที่เพิ่งโผล่มา: โตขึ้นจากจุดเล็ก ๆ
+    dock_glide: i32,          // 256 = เพิ่งเริ่มเลื่อน, 0 = ถึงแล้ว
+    flight: Option<Flight>,
     dock_zoom: i32, // Dock กำลังขยายแค่ไหน 0-256 (ค่อย ๆ เปลี่ยนตอนเมาส์เข้า/ออก)
     dock_x: i32,    // เมาส์อยู่ตรงไหนของ Dock
     dock_slow: u32,
@@ -691,6 +732,13 @@ impl Desktop {
             anim: None,
             wobbles: Vec::new(),
             meter: Meter::new(),
+            dock: crate::dock::Dock::new(),
+            pinned: Vec::new(),
+            dock_goal: DockPlaces { left: 0, right: 0, icons: Vec::new(), ends: (0, 0) },
+            dock_shift: DockPlaces { left: 0, right: 0, icons: Vec::new(), ends: (0, 0) },
+            dock_new: Vec::new(),
+            dock_glide: 0,
+            flight: None,
             dock_zoom: 0,
             dock_x: 0,
             dock_slow: 0,
@@ -765,6 +813,8 @@ impl Desktop {
         self.card_pointer = None;
         self.prepare_wallpaper();
         self.move_pointer(0, 0);
+        self.dock_goal = DockPlaces::default();
+        self.flight = None;
         self.drag = None;
         self.snap = None;
         self.drawn_pointer = None; // ลูกศรเก่าอยู่บนภาพของโหมดเก่า ไม่ต้องลบ
@@ -808,7 +858,10 @@ impl Desktop {
         crate::autolock::load();
         audio::load_settings();
         crate::display::load();
+        self.dock = crate::dock::Dock::load();
+        self.dock_goal = DockPlaces::default();
         self.sync_icons();
+        self.refresh_pins();
         self.open(AppKind::Terminal);
         self.mark_all();
     }
@@ -828,6 +881,7 @@ impl Desktop {
         self.net_menu_open = false;
         self.sound_menu_open = false;
         self.drag = None;
+        self.flight = None;
         self.snap = None;
         self.wobbles.clear();
         self.anim = None;
@@ -879,6 +933,8 @@ impl Desktop {
             let _ = crate::tasks::stop(*pid); // reap_apps เก็บกวาดให้ใน tick ถัดไป
         }
         self.apps.clear();
+        self.pinned.clear();
+        self.flight = None;
         self.icons.clear();
         self.chosen_icons.clear();
         self.selected_icon = None;
@@ -998,17 +1054,125 @@ impl Desktop {
         Rect::new(0, 0, self.width, BAR_H)
     }
 
+    // ใส่ได้กี่แอป (เต็มความกว้างจอแล้วพอ)
+    fn dock_room(&self) -> usize {
+        ((self.width - 40) / DOCK_STEP - 3).max(1) as usize
+    }
+
+    // แอปที่กำลังถูกลากอยู่ในมือ: (แอป, หยิบมาจากเมนูแอปไหม)
+    fn held_app(&self) -> Option<(AppKind, bool)> {
+        match self.drag {
+            Some(Drag::App { kind, from_menu, ghost, .. }) if !ghost.is_empty() => Some((kind, from_menu)),
+            _ => None,
+        }
+    }
+
+    // กดไอคอนแอปค้างไว้แต่ยังไม่ได้ลาก (ยังเป็นแค่คลิก: Dock ไม่ต้องหุบ ป้ายชื่อไม่ต้องหาย)
+    fn pressing_app(&self) -> bool {
+        matches!(self.drag, Some(Drag::App { ghost, .. }) if ghost.is_empty())
+    }
+
     // แอปใน Dock: ที่ปักไว้ + แอปอื่นที่มีหน้าต่างเปิดอยู่
-    fn dock_items(&self) -> Vec<AppKind> {
-        let mut items = Vec::from(DOCK_APPS);
-        items.extend(self.apps.iter().map(|(i, _)| AppKind::App(*i)));
-        for win in self.windows.iter().flatten().filter(|w| !w.popup()) {
-            if !items.contains(&win.kind) {
-                items.push(win.kind);
+    // None = ช่องว่างที่เปิดรอแอปที่กำลังลากมาวาง
+    fn dock_items(&self) -> Vec<Option<AppKind>> {
+        let row = |without: Option<AppKind>| {
+            let mut row: Vec<Option<AppKind>> = self.pinned.iter().filter(|k| Some(**k) != without).map(|k| Some(*k)).collect();
+            let pins = row.len();
+            for win in self.windows.iter().flatten().filter(|w| !w.popup()) {
+                if Some(win.kind) != without && !row.contains(&Some(win.kind)) {
+                    row.push(Some(win.kind));
+                }
+            }
+            (row, pins)
+        };
+        let mut items = match self.held_app() {
+            Some((kind, from_menu)) => {
+                let (mut rest, pins) = row(Some(kind));
+                match self.dock_gap(pins, rest.len(), from_menu) {
+                    Some(at) => rest.insert(at, None),
+                    None if from_menu => rest = row(None).0, // ยังไม่ถึง Dock: ของเดิมอยู่ครบ
+                    None => {}
+                }
+                rest
+            }
+            None => row(None).0,
+        };
+        items.truncate(self.dock_room());
+        items
+    }
+
+    // เมาส์อยู่เหนือช่องที่เท่าไรของส่วนที่ปักไว้ (pins ตัว จากทั้งหมด count ตัว) None = อยู่นอก Dock
+    // คิดจาก Dock ที่มีช่องว่างแล้วเสมอ ไม่งั้นพอช่องเปิด Dock กว้างขึ้น คำตอบจะเปลี่ยนไปมา
+    fn dock_gap(&self, pins: usize, count: usize, from_menu: bool) -> Option<usize> {
+        let (x, y) = (self.pointer_x, self.pointer_y);
+        let rest = self.dock_rest(count as i32 + 3);
+        let above = if from_menu { 8 } else { DOCK_PULL }; // เมนูแอปลอยอยู่ติด Dock
+        if y < rest.y - above || x < rest.x - 40 || x >= rest.right() + 40 {
+            return None;
+        }
+        Some(((x - rest.x - 4 - DOCK_STEP) / DOCK_STEP).clamp(0, pins as i32) as usize)
+    }
+
+    // ชื่อที่ใช้จำแอปนี้ใน dock.cfg (None = ปักไม่ได้: ไม่รู้ว่าจะเปิดมันอีกครั้งยังไง)
+    fn dock_name(&self, kind: AppKind) -> Option<String> {
+        match kind {
+            AppKind::App(i) => Some(alloc::format!("app:{}", apps::look(i).id)),
+            AppKind::Linux(i) if kind.opens_again() => crate::linux_apps::id_of(i).map(|id| alloc::format!("linux:{}", id)),
+            _ => DOCK_NAMES.iter().find(|(_, k)| *k == kind).map(|(name, _)| String::from(*name)),
+        }
+    }
+
+    fn dock_kind(&self, name: &str) -> Option<AppKind> {
+        if let Some(id) = name.strip_prefix("app:") {
+            return self.apps.iter().find(|(_, a)| a.id == id).map(|(i, _)| AppKind::App(*i));
+        }
+        if let Some(id) = name.strip_prefix("linux:") {
+            return crate::linux_apps::find(id).map(AppKind::Linux);
+        }
+        DOCK_NAMES.iter().find(|(n, _)| *n == name).map(|(_, k)| *k)
+    }
+
+    // รายชื่อหรือของที่ติดตั้งเปลี่ยน: แอปใหม่ได้ที่ใน Dock แล้วหาว่าแต่ละชื่อคือแอปไหน
+    fn refresh_pins(&mut self) {
+        if self.user.is_empty() {
+            return;
+        }
+        let mut installed: Vec<String> = self.apps.iter().map(|(_, a)| alloc::format!("app:{}", a.id)).collect();
+        installed.extend(crate::linux_apps::from_store().into_iter().map(|id| alloc::format!("linux:{}", id)));
+        self.dock.welcome(&installed);
+        let mut pinned: Vec<AppKind> = Vec::new();
+        for kind in self.dock.pins().iter().filter_map(|name| self.dock_kind(name)) {
+            if !pinned.contains(&kind) {
+                pinned.push(kind);
             }
         }
-        items.truncate(((self.width - 40) / DOCK_STEP - 3).max(1) as usize); // เต็มความกว้างจอแล้วพอ
-        items
+        if pinned != self.pinned {
+            self.pinned = pinned;
+            self.mark_sheet(self.dock_area());
+        }
+    }
+
+    // ปักไว้หน้าแอป before (None = ท้ายของที่ปักไว้) คืน false = ใส่ไม่ได้
+    fn dock_add(&mut self, kind: AppKind, before: Option<AppKind>) -> bool {
+        let Some(name) = self.dock_name(kind) else { return false };
+        if !self.pinned.contains(&kind) && self.pinned.len() >= self.dock_room() {
+            self.show_toast(String::from("The Dock is full"));
+            return false;
+        }
+        let before = before.and_then(|k| self.dock_name(k));
+        self.dock.put(&name, before.as_deref());
+        self.refresh_pins();
+        true
+    }
+
+    fn dock_remove(&mut self, kind: AppKind) {
+        let Some(name) = self.dock_name(kind) else { return };
+        self.dock.take_out(&name);
+        self.refresh_pins();
+        if !self.windows_of(kind).is_empty() {
+            // ไอคอนยังอยู่เพราะแอปเปิดอยู่ (จุดใต้ไอคอน) ไม่บอก = ดูเหมือนเอาออกไม่ได้
+            self.show_toast(alloc::format!("{} leaves the Dock when you close it", kind.name()));
+        }
     }
 
     // แผ่นของ Dock ตอนไม่มีเมาส์: กลางจอ กว้างตามจำนวนไอคอน (เมนูแอป + แอป + ถังขยะ)
@@ -1037,7 +1201,192 @@ impl Desktop {
         for (x, _) in &mut icons {
             *x -= left;
         }
-        (Rect::new(rest.x - left, rest.y, rest.w + grown, rest.h), icons)
+        let mut plate = Rect::new(rest.x - left, rest.y, rest.w + grown, rest.h);
+        if self.dock_glide > 0 {
+            // ยังเลื่อนไม่ถึงที่: บวกระยะที่เหลือ
+            let (still, items, last) = (self.dock_left(), self.dock_items(), icons.len() - 1);
+            let part = |all: i32| all * still / 256;
+            for (i, (x, size)) in icons.iter_mut().enumerate() {
+                let kind = i.checked_sub(1).and_then(|i| items.get(i)).copied().flatten();
+                *x += part(match kind {
+                    Some(kind) => self.dock_shift.icons.iter().find(|(k, _)| *k == kind).map_or(0, |(_, by)| *by),
+                    None if i == 0 => self.dock_shift.ends.0,
+                    None if i == last => self.dock_shift.ends.1,
+                    None => 0,
+                });
+                if kind.is_some_and(|k| self.dock_new.contains(&k)) {
+                    let small = part(*size);
+                    (*x, *size) = (*x + small / 2, *size - small);
+                }
+            }
+            let right = plate.right() + part(self.dock_shift.right);
+            plate.x += part(self.dock_shift.left);
+            plate.w = right - plate.x;
+        }
+        (plate, icons)
+    }
+
+    // ระยะที่ยังเหลือต้องเลื่อน จาก 256: เร็วตอนแรกแล้วค่อย ๆ หยุด
+    fn dock_left(&self) -> i32 {
+        self.dock_glide * self.dock_glide / 256
+    }
+
+    // ที่ของทุกอย่างเมื่อไม่มีเมาส์และหยุดเลื่อนแล้ว
+    fn dock_places(&self) -> DockPlaces {
+        let items = self.dock_items();
+        let rest = self.dock_rest(items.len() as i32 + 2);
+        let at = |i: usize| rest.x + 4 + i as i32 * DOCK_STEP;
+        DockPlaces {
+            left: rest.x,
+            right: rest.right(),
+            icons: items.iter().enumerate().filter_map(|(i, kind)| kind.map(|k| (k, at(i + 1)))).collect(),
+            ends: (at(0), at(items.len() + 1)),
+        }
+    }
+
+    // เรียกทุกรอบก่อนวาด: ของใน Dock เปลี่ยน (ใส่ เอาออก สลับที่ เปิดแอป) = เลื่อนจากที่ที่ตาเห็นอยู่ไปที่ใหม่
+    // เคล็ด: จัดของลงที่ใหม่ทันที แล้วบวกระยะห่างจากที่เดิมที่ค่อย ๆ หดเป็นศูนย์
+    fn glide_dock(&mut self, ticks: i32) -> bool {
+        let places = self.dock_places();
+        if places != self.dock_goal {
+            let was = core::mem::replace(&mut self.dock_goal, places);
+            let still = if self.dock_glide > 0 { self.dock_left() } else { 0 };
+            let (goal, shift) = (&self.dock_goal, &self.dock_shift);
+            let by = |was: i32, shift: i32, goal: i32| was + shift * still / 256 - goal;
+            let landing = self.flight.as_ref().map(|f| f.kind);
+            let (mut icons, mut new) = (Vec::new(), Vec::new());
+            for (kind, x) in &goal.icons {
+                let seen = |all: &[(AppKind, i32)]| all.iter().find(|(k, _)| k == kind).map(|(_, x)| *x);
+                match seen(&was.icons) {
+                    Some(old) => icons.push((*kind, by(old, seen(&shift.icons).unwrap_or(0), *x))),
+                    None if landing != Some(*kind) => new.push(*kind),
+                    None => {}
+                }
+            }
+            let next = DockPlaces {
+                left: by(was.left, shift.left, goal.left),
+                right: by(was.right, shift.right, goal.right),
+                icons,
+                ends: (by(was.ends.0, shift.ends.0, goal.ends.0), by(was.ends.1, shift.ends.1, goal.ends.1)),
+            };
+            // ครั้งแรกหลังล็อกอิน/เปลี่ยนขนาดจอ หรือเครื่องวาดไม่ทัน: ไปที่ใหม่เลย
+            let moves = was.right != 0 && self.login.is_none() && self.meter.allowed();
+            (self.dock_shift, self.dock_new, self.dock_glide) = (next, new, if moves { 256 } else { 0 });
+            self.mark_sheet(self.dock_area());
+        }
+        if self.dock_glide == 0 || ticks == 0 {
+            return false;
+        }
+        let old = self.dock_paint();
+        self.dock_glide = (self.dock_glide - ticks * DOCK_GLIDE).max(0);
+        self.mark_sheet(old.union(self.dock_paint()));
+        true
+    }
+
+    // กรอบของไอคอนแอปนี้ใน Dock (target_rect ยาวลงไปถึงขอบจอ)
+    fn dock_icon_rect(&self, kind: AppKind) -> Option<Rect> {
+        let r = self.target_rect(Target::Dock(kind));
+        (!r.is_empty()).then(|| Rect::new(r.x, self.dock_rect().y + DOCK_PAD + DOCK_ICON - r.w, r.w, r.w))
+    }
+
+    fn fly(&mut self, kind: AppKind, from: Rect, to: Landing) {
+        if from.is_empty() || !self.meter.allowed() {
+            return;
+        }
+        self.flight = Some(Flight { kind, from, at: from, left: 256, to });
+        self.mark_sheet(held_area(from));
+    }
+
+    fn step_flight(&mut self, ticks: i32) {
+        let Some(mut f) = self.flight.take() else { return };
+        self.mark_sheet(held_area(f.at));
+        f.left -= ticks * FLIGHT_STEP;
+        let (from, still) = (f.from, (f.left * f.left / 256).clamp(0, 256));
+        let to = match f.to {
+            Landing::Dock => self.dock_icon_rect(f.kind).unwrap_or(from),
+            Landing::Away => Rect::new(from.x + from.w / 2, from.y + from.h / 2, 0, 0),
+            Landing::Back(home) => home,
+        };
+        if f.left <= 0 {
+            self.mark_sheet(self.dock_area()); // ถึงแล้ว: Dock วาดไอคอนตัวจริงแทน
+            return;
+        }
+        let mix = |from: i32, to: i32| to + (from - to) * still / 256;
+        f.at = Rect::new(mix(from.x, to.x), mix(from.y, to.y), mix(from.w, to.w), mix(from.h, to.h));
+        self.mark_sheet(held_area(f.at));
+        self.flight = Some(f);
+    }
+
+    // มีอะไรของ Dock ขยับอยู่ไหม (ใช้จับเวลาว่าเครื่องวาดทันไหม)
+    fn dock_moving(&self) -> bool {
+        self.dock_zoom > 0 || self.dock_glide > 0 || self.flight.is_some() || self.held_app().is_some()
+    }
+
+    // ปล่อยไอคอนแอปที่กดหรือลากอยู่
+    fn drop_app(&mut self) {
+        let Some(Drag::App { kind, home, start_x, start_y, from_menu, ghost }) = self.drag else { return };
+        let (px, py) = (self.pointer_x, self.pointer_y);
+        if ghost.is_empty() {
+            self.drag = None;
+            // ไม่ได้ลาก = คลิก (แอปที่ปักไม่ได้ลากออกไปแล้วปล่อยที่อื่น = เปลี่ยนใจ)
+            if (px - start_x).abs() + (py - start_y).abs() < 8 || home.contains(px, py) {
+                if from_menu {
+                    self.start_open = false;
+                    self.mark_sheet(shadowed(self.start_rect()));
+                    self.mark_sheet(self.dock_area());
+                    self.open(kind);
+                } else {
+                    self.dock_click(kind);
+                }
+            }
+            return;
+        }
+        let row = self.dock_items();
+        self.drag = None;
+        self.mark_sheet(held_area(ghost).union(self.dock_area()));
+        let to = match row.iter().position(|k| k.is_none()) {
+            Some(at) => {
+                // วางหน้าตัวถัดไปที่ปักไว้ (ตัวถัดไปเป็นแค่แอปที่เปิดอยู่ = ท้ายของที่ปักไว้)
+                let next = row.get(at + 1).copied().flatten().filter(|k| self.pinned.contains(k));
+                if self.dock_add(kind, next) || !from_menu { Landing::Dock } else { Landing::Back(home) }
+            }
+            None if from_menu => Landing::Back(home),
+            None => {
+                if self.pinned.contains(&kind) {
+                    self.dock_remove(kind);
+                }
+                if self.windows_of(kind).is_empty() { Landing::Away } else { Landing::Dock }
+            }
+        };
+        self.fly(kind, ghost, to);
+    }
+
+    // Esc ระหว่างลาก: เหมือนไม่เคยลาก
+    fn cancel_app_drag(&mut self) -> bool {
+        let Some(Drag::App { kind, home, from_menu, ghost, .. }) = self.drag else { return false };
+        if ghost.is_empty() {
+            return false;
+        }
+        self.drag = None;
+        self.mark_sheet(held_area(ghost).union(self.dock_area()));
+        self.fly(kind, ghost, if from_menu { Landing::Back(home) } else { Landing::Dock });
+        true
+    }
+
+    // แอปที่จุดนี้ของเมนูแอป (ตารางหรือผลค้นหา) พร้อมกรอบของไอคอน
+    fn start_app_at(&self, x: i32, y: i32) -> Option<(AppKind, Rect)> {
+        let (r, target) = self.start_targets().into_iter().find(|(r, _)| r.contains(x, y))?;
+        match target {
+            StartTarget::App(i) => match self.start_items().get(i) {
+                Some((_, MenuAction::Open(kind))) => Some((*kind, Rect::new(r.x + (r.w - 44) / 2, r.y + 8, 44, 44))),
+                _ => None,
+            },
+            StartTarget::Found(i) => match self.start_found.get(i).map(|f| &f.action) {
+                Some(FoundAction::Menu(MenuAction::Open(kind))) => Some((*kind, Rect::new(r.x + 8, r.y + 5, 28, 28))),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     // เมาส์ขยับหรือเวลาเดิน: Dock ควรขยายไหม (ticks = ผ่านมากี่ tick, 0 = แค่เมาส์ขยับ)
@@ -1045,7 +1394,7 @@ impl Desktop {
         let rest = self.dock_rest(self.dock_items().len() as i32 + 2);
         let (x, y) = (self.pointer_x, self.pointer_y);
         let top = rest.y - if self.dock_zoom > 0 { DOCK_GROW - DOCK_PAD } else { 0 };
-        let quiet = self.login.is_none() && self.drag.is_none() && self.menu.is_none() && self.switcher.is_none() && !self.start_open;
+        let quiet = self.login.is_none() && (self.drag.is_none() || self.pressing_app()) && self.menu.is_none() && self.switcher.is_none() && !self.start_open;
         let near = quiet && self.meter.allowed() && y >= top && x >= rest.x && x < rest.right();
         if !near && self.dock_zoom == 0 {
             return;
@@ -2238,7 +2587,7 @@ impl Desktop {
     }
 
     fn hot_at(&self, x: i32, y: i32) -> Option<Rect> {
-        if self.drag.is_some() || self.switcher.is_some() {
+        if (self.drag.is_some() && !self.pressing_app()) || self.switcher.is_some() {
             return None;
         }
         if self.menu.is_some() {
@@ -2279,6 +2628,21 @@ impl Desktop {
         match drag {
             Drag::Volume => {
                 self.slide_volume();
+                return;
+            }
+            Drag::App { kind, home, start_x, start_y, from_menu, ghost } => {
+                if ghost.is_empty() && ((px - start_x).abs() + (py - start_y).abs() < 6 || self.dock_name(kind).is_none()) {
+                    return; // ยังนับเป็นคลิก หรือปักไม่ได้จึงลากไม่ได้
+                }
+                let r = Rect::new(px - DOCK_HELD / 2, py - DOCK_HELD / 2, DOCK_HELD, DOCK_HELD);
+                if r != ghost {
+                    if ghost.is_empty() {
+                        self.dock_slow = 0;
+                        self.mark_sheet(self.dock_area());
+                    }
+                    self.drag = Some(Drag::App { kind, home, start_x, start_y, from_menu, ghost: r });
+                    self.mark_sheet(held_area(r).union(held_area(ghost)));
+                }
                 return;
             }
             Drag::Move { slot, offset_x, offset_y, start_x, start_y } => {
@@ -2492,6 +2856,9 @@ impl Desktop {
             audio::blip();
             return;
         }
+        if let Some(Drag::App { .. }) = self.drag {
+            return self.drop_app();
+        }
         let (px, py) = (self.pointer_x, self.pointer_y);
         // ปล่อยปุ่มหลังกดในหน้าต่างของโปรแกรม = บอกโปรแกรมว่าปล่อยแล้ว
         if let Some(Drag::Select { slot }) = self.drag {
@@ -2613,6 +2980,11 @@ impl Desktop {
 
         // เมนู Start เปิดอยู่: คลิกรายการ = ทำตามนั้น, คลิกที่อื่น = ปิดเมนู
         if self.start_open {
+            if let Some((kind, home)) = self.start_app_at(x, y) {
+                // เปิดแอปตอนปล่อยปุ่ม (drop_app): กดค้างแล้วลากลง Dock ได้
+                self.drag = Some(Drag::App { kind, home, start_x: x, start_y: y, from_menu: true, ghost: NO_RECT });
+                return;
+            }
             let item = self.start_targets().into_iter().find(|(r, _)| r.contains(x, y)).map(|(_, t)| t);
             let inside = self.start_rect().contains(x, y);
             let on_start = self.target_rect(Target::Start).contains(x, y);
@@ -3088,6 +3460,15 @@ impl Desktop {
         self.close(slot);
     }
 
+    // บรรทัดในเมนู: ใส่หรือเอาออกจาก Dock แล้วแต่ว่าตอนนี้อยู่ไหม
+    fn dock_choice(&self, kind: AppKind, add: &str) -> MenuItem {
+        if self.pinned.contains(&kind) {
+            item("Remove from Dock", "", MenuCmd::DockRemove(kind), true)
+        } else {
+            item(add, "", MenuCmd::DockAdd(kind), self.dock_name(kind).is_some())
+        }
+    }
+
     // เมนูที่ลอยเหนือ Dock (รู้ความสูงของเมนูก่อน แล้วค่อยวาง)
     fn open_menu_above_dock(&mut self, x: i32, items: Vec<MenuItem>) {
         self.open_menu(x, 0, items);
@@ -3110,7 +3491,10 @@ impl Desktop {
                 self.mark_sheet(shadowed(self.start_rect()));
                 self.mark_sheet(self.dock_area());
             }
-            Target::Dock(kind) => self.dock_click(kind),
+            Target::Dock(kind) => {
+                let home = self.target_rect(target);
+                self.drag = Some(Drag::App { kind, home, start_x: x, start_y: y, from_menu: false, ghost: NO_RECT });
+            }
             Target::Language => {
                 crate::keyboard::toggle_thai();
                 self.mark_sheet(self.target_rect(Target::Language));
@@ -3214,6 +3598,13 @@ impl Desktop {
             return;
         }
         self.close_menu();
+        if let Some((kind, _)) = self.start_app_at(x, y).filter(|_| self.start_open) {
+            // เมนูแอปเปิดค้างไว้ข้างหลัง: ใส่ Dock ได้หลายตัวติดกัน
+            let mut items = vec![item(kind.name(), "", MenuCmd::Label, false), separator(), item("Open", "", MenuCmd::NewWindow(kind), true)];
+            items.push(self.dock_choice(kind, "Add to Dock"));
+            self.open_menu(x, y, items);
+            return;
+        }
         if self.start_open || self.net_menu_open || self.sound_menu_open {
             self.close_sound_menu();
             self.start_open = false;
@@ -3265,7 +3656,9 @@ impl Desktop {
                     items.push(separator());
                 }
                 items.push(item("New window", "", MenuCmd::NewWindow(kind), kind.opens_again()));
+                items.push(self.dock_choice(kind, "Keep in Dock"));
                 if !slots.is_empty() {
+                    items.push(separator());
                     items.push(item("Quit", "", MenuCmd::Quit(kind), true));
                 }
                 self.open_menu_above_dock(x, items);
@@ -3395,6 +3788,7 @@ impl Desktop {
                 return;
             }
             Key::Lock => return self.lock(),
+            Key::Escape if self.cancel_app_drag() => return,
             _ => {}
         }
         // เมนูคลิกขวาเปิดอยู่: แป้นอะไรก็ปิดเมนู (Esc ปิดแล้วจบ)
@@ -3669,11 +4063,16 @@ impl Desktop {
         self.dock_time = now;
         if ticks > 0 {
             self.sync_program_windows(); // ภาพใหม่จากโปรแกรม: ดูทุก tick (อยู่ใน tick ที่เดินช้าเคยทำให้ทุกโปรแกรมได้แค่ 10 ภาพ/วินาที)
+        }
+        // หน้าต่างใหม่จากข้างบนอาจเพิ่มไอคอนใน Dock: ดูหลังจากนั้นเสมอ และทุกรอบ (ไม่งั้นมีหนึ่งภาพที่ไอคอนกระโดดไปที่ใหม่ก่อน)
+        let moved = self.glide_dock(ticks);
+        if ticks > 0 {
             let before = self.dock_zoom;
             self.update_dock(ticks);
-            if self.dock_zoom != before {
+            if self.dock_zoom != before || moved {
                 self.update_hot(); // ไอคอนขยับไปใต้เมาส์แล้ว ทั้งที่เมาส์อยู่กับที่
             }
+            self.step_flight(ticks);
         }
         let mut changed = NO_RECT;
         // Task Manager ต้องรู้ว่ามีหน้าต่างอะไรบ้าง: รวบรวมก่อน (ข้างในลูปยืม windows แบบแก้ไขอยู่ ถามซ้อนไม่ได้)
@@ -3781,9 +4180,15 @@ impl Desktop {
             self.mark_all();
         }
         self.reap_apps();
+        if self.login.is_some() && crate::pic::ticks() >= self.sync_due {
+            // อ่านชื่อกับไอคอนของโปรแกรม Linux รอไว้ตั้งแต่หน้าล็อกอิน: เข้ามาแล้ว Dock ครบเลย ไม่ใช่โผล่ทีหลัง
+            self.sync_due = crate::pic::ticks() + 100;
+            crate::linux_apps::refresh();
+        }
         if crate::linux_apps::version() != self.linux_version {
             self.linux_version = crate::linux_apps::version();
             self.linux_apps = crate::linux_apps::list();
+            self.refresh_pins();
             for win in self.windows.iter_mut().flatten() {
                 if let App::Store(s) = &mut win.app {
                     s.files_changed();
@@ -3907,7 +4312,7 @@ impl Desktop {
                 self.pixel_format = Some(screen.format());
                 self.meter.start();
             }
-            if self.anim.is_some() || self.dock_zoom > 0 || !self.wobbles.is_empty() {
+            if self.anim.is_some() || self.dock_moving() || !self.wobbles.is_empty() {
                 let late = self.meter.frame(crate::anim::cycles() - began);
                 let slow = match &mut self.anim {
                     Some(anim) => &mut anim.slow,
@@ -4111,7 +4516,7 @@ impl Desktop {
             self.pixel_format = Some(screen.format());
             self.meter.start();
         }
-        if self.anim.is_some() || self.dock_zoom > 0 || !self.wobbles.is_empty() {
+        if self.anim.is_some() || self.dock_moving() || !self.wobbles.is_empty() {
             let late = self.meter.frame(used);
             let slow = match &mut self.anim {
                 Some(anim) => &mut anim.slow,
@@ -4140,8 +4545,10 @@ impl Desktop {
         match self.drag {
             Some(Drag::Icon { ghost, .. }) => out.push(icon_paint_area(ghost)),
             Some(Drag::Row { ghost, .. }) => out.push(ghost),
+            Some(Drag::App { ghost, .. }) => out.push(held_area(ghost)),
             _ => {}
         }
+        out.extend(self.flight.as_ref().map(|f| held_area(f.at)));
         out.retain(|r| !r.is_empty());
         out
     }
@@ -4193,7 +4600,7 @@ impl Desktop {
     fn cursor_shape(&self) -> Cursor {
         let edges = match self.drag {
             Some(Drag::Resize { edges, .. }) => edges,
-            Some(Drag::Volume) | Some(Drag::Move { .. }) | Some(Drag::Icon { .. }) | Some(Drag::Row { .. }) | Some(Drag::Band { .. }) | Some(Drag::Select { .. }) => 0,
+            Some(Drag::Volume) | Some(Drag::App { .. }) | Some(Drag::Move { .. }) | Some(Drag::Icon { .. }) | Some(Drag::Row { .. }) | Some(Drag::Band { .. }) | Some(Drag::Select { .. }) => 0,
             None if self.login.is_some() => 0,
             None if self.start_open || self.net_menu_open || self.sound_menu_open || self.menu.is_some() || self.on_bars(self.pointer_x, self.pointer_y) => 0,
             None => {
@@ -4360,6 +4767,16 @@ impl Desktop {
                 }
             }
         }
+        // แอปที่อยู่ในมือ และตัวที่เพิ่งปล่อยกำลังบินไปที่ของมัน
+        if let Some(f) = &self.flight {
+            draw_dock_icon(c, f.at, f.kind.icon());
+        }
+        if let (Some(Drag::App { kind, ghost, .. }), Some((_, from_menu))) = (self.drag, self.held_app()) {
+            draw_dock_icon(c, ghost, kind.icon());
+            if !from_menu && self.pinned.contains(&kind) && !self.dock_items().contains(&None) {
+                draw_tooltip(c, ghost, ghost.y, "Remove from Dock");
+            }
+        }
         if self.menu.is_some() {
             self.draw_menu(c);
         }
@@ -4419,7 +4836,7 @@ impl Desktop {
         let apps = self.dock_items();
         out.push((at(apps.len() + 1), Target::Trash));
         for (i, kind) in apps.into_iter().enumerate() {
-            out.push((at(i + 1), Target::Dock(kind)));
+            out.extend(kind.map(|kind| (at(i + 1), Target::Dock(kind))));
         }
         out
     }
@@ -4524,7 +4941,10 @@ impl Desktop {
                 }
                 Target::Start => icon(c, Icon::Start.look(), hover || self.start_open, "Apps"),
                 Target::Dock(kind) => {
-                    icon(c, kind.icon(), hover, kind.name());
+                    // ตัวที่กำลังบินมาลงช่องนี้: รอให้ถึงก่อน
+                    if !self.flight.as_ref().is_some_and(|f| f.kind == kind && f.to == Landing::Dock) {
+                        icon(c, kind.icon(), hover, kind.name());
+                    }
                     if self.windows.iter().flatten().any(|w| w.kind == kind) {
                         // จุดใต้ไอคอน = เปิดอยู่
                         c.blend_round(Rect::new(r.x + r.w / 2 - 2, bar.bottom() - 7, 4, 4), 2, TASKBAR_TEXT.now(), 230);
@@ -5032,6 +5452,7 @@ impl Desktop {
         self.renaming = renaming.and_then(|(n, text)| self.find_icon(&n).map(|i| (i, text)));
         self.last_icon_click = None;
         self.apps = installed;
+        self.refresh_pins();
         for win in self.windows.iter_mut().flatten() {
             if let App::Store(s) = &mut win.app {
                 s.files_changed();
@@ -5655,6 +6076,20 @@ impl Desktop {
                     self.close_safely(slot);
                 }
             }
+            MenuCmd::DockAdd(kind) => {
+                // บินจากเมนูแอปลงมาที่ช่องของมัน (มีใน Dock อยู่แล้วเพราะเปิดอยู่ = แค่เลื่อนที่)
+                let from = if self.start_open { self.start_app_at(x, y).filter(|(k, _)| *k == kind).map(|(_, r)| r) } else { None };
+                if self.dock_add(kind, None) {
+                    self.fly(kind, from.unwrap_or(NO_RECT), Landing::Dock);
+                }
+            }
+            MenuCmd::DockRemove(kind) => {
+                let from = self.dock_icon_rect(kind);
+                self.dock_remove(kind);
+                if self.windows_of(kind).is_empty() {
+                    self.fly(kind, from.unwrap_or(NO_RECT), Landing::Away);
+                }
+            }
             MenuCmd::Label | MenuCmd::Separator => {}
         }
     }
@@ -5864,6 +6299,18 @@ fn draw_panel(c: &mut Canvas, r: Rect) {
 }
 
 // ไอคอนแอป: สี่เหลี่ยมสี + ตัวอักษร (ขนาดใหญ่ใช้ตัวอักษรขยาย 2-3 เท่า)
+// ส่วนที่ต้องวาดใหม่ของไอคอนที่ลอยอยู่ รวมป้ายข้างบน
+fn held_area(r: Rect) -> Rect {
+    if r.is_empty() { NO_RECT } else { Rect::new(r.x - 60, r.y - 34, r.w + 120, r.h + 38) }
+}
+
+// ไอคอนแอปขนาดใดก็ได้ (ภาพที่มีหลายขนาดย่อจากตัวใหญ่ให้นุ่ม)
+fn draw_dock_icon(c: &mut Canvas, r: Rect, look: (Rgb, char)) {
+    if r.w >= 8 && (r.w == DOCK_ICON || !art::draw_scaled(c, r.x, r.y, r.w, look.1)) {
+        draw_icon(c, r.x, r.y, r.w, look);
+    }
+}
+
 // ป้ายชื่อลอยเหนือไอคอนใน Dock
 fn draw_tooltip(c: &mut Canvas, r: Rect, dock_y: i32, name: &str) {
     let w = text_width(name) + 16;

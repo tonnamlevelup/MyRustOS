@@ -50,6 +50,16 @@ pub fn find(id: &str) -> Option<u16> {
     ENTRIES.lock().iter().find(|e| e.id == id).map(|e| e.index)
 }
 
+// ชื่อไฟล์ .desktop ของโปรแกรมนี้ (Dock จำด้วยชื่อนี้: ลำดับเปลี่ยนได้ทุกครั้งที่เปิดเครื่อง)
+pub fn id_of(index: u16) -> Option<String> {
+    ENTRIES.lock().iter().find(|e| e.index == index && !e.id.chars().any(|c| c.is_control())).map(|e| e.id.clone())
+}
+
+// โปรแกรมจากหน้า App Store ที่ติดตั้งอยู่
+pub fn from_store() -> Vec<String> {
+    ENTRIES.lock().iter().filter(|e| OFFERS.iter().any(|o| o.package == e.id)).map(|e| e.id.clone()).collect()
+}
+
 // มีอะไรติดตั้งเพิ่ม/ลบไหม (ดูแค่รายชื่อไฟล์) ถ้ามีไปอ่านในงานเบื้องหลัง
 pub fn refresh() {
     let now: Vec<(String, u64)> = {

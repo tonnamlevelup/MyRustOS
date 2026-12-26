@@ -44,6 +44,7 @@ mod taskman;
 mod settings;
 mod desktop;
 mod display;
+mod dock;
 mod editor;
 mod font;
 mod font_thai;
