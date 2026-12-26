@@ -900,6 +900,20 @@ done:
         S3(60, same && lower == 0 && now == before - 5 && (id == 0 ? back == 0 : back == -13) && S3(140, 0, 99999, 0) == -3 && S3(140, 9, 0, 0) == -22 ? 0 : 1, 0, 0);
     }
     long code = status_of(pid);
+    // a file in a folder that is closed to us: "no permission", not "no such file" (apt asks this way before it installs a .deb)
+    if (S0(102) != 0) {
+        S2(83, "/tmp/closed", 0700); // from an earlier run it is still there, and still ours
+        S2(90, "/tmp/closed", 0700);
+        long f = S3(2, "/tmp/closed/file", 0x42, 0644);
+        S1(3, f);
+        S2(90, "/tmp/closed", 0);
+        long there = S3(2, "/tmp/closed/file", 0, 0), missing = S3(2, "/tmp/closed/other", 0, 0), folder = S3(2, "/tmp/closed/file", 0x10000, 0);
+        check("open in a closed folder says no permission", f >= 0 && there == -13 && missing == -13 && folder == -13, there);
+        S2(90, "/tmp/closed", 0700);
+        S1(87, "/tmp/closed/file");
+        S1(84, "/tmp/closed");
+        check("open of a file that is not there says so", S3(2, "/tmp/closed/file", 0, 0) == -2 && S3(2, "/tmp/closed", 0x10000, 0) == -2, 0);
+    }
     check("nice: a program may only step back, not forward", code == 0 && S3(140, 0, 0, 0) == before, code);
 }
 

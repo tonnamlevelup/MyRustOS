@@ -1502,7 +1502,7 @@ fn trace_after(number: u64, args: [u64; 5], result: i64) {
         Some(list) => list.split(',').any(|n| n.parse() == Ok(number)),
     };
     if shown {
-        let path = if matches!(number, 59 | 257 | 262 | 89 | 21) { text_at(args[matches!(number, 257 | 262) as usize]).unwrap_or_default() } else { String::new() };
+        let path = if matches!(number, 59 | 257 | 262 | 269 | 439 | 89 | 21) { text_at(args[matches!(number, 257 | 262 | 269 | 439) as usize]).unwrap_or_default() } else { String::new() };
         serial_println!("[{} {}] {}({:x}, {:x}, {:x}, {:x}, {:x}) = {} {}", crate::pic::ticks(), tasks::current_id(), number, args[0], args[1], args[2], args[3], args[4], result, path);
     }
 }
@@ -2084,8 +2084,13 @@ fn open(folder: u64, name: u64, flags: u64, mode: u64) -> i64 {
         }
         return add_fd(Object::Folder { path, at: Arc::default() }, flags, 0);
     }
+    // ไม่เจอเพราะไม่มี หรือเพราะอยู่ในโฟลเดอร์ที่เราเข้าไม่ได้: คนละคำตอบ (apt ใช้แยกว่าต้องอ่านไฟล์ .deb ในนาม root ไหม)
+    let missing = || {
+        let seen = FS.lock().stat(&path);
+        seen.err().map_or(-ENOENT, errno)
+    };
     if flags & 0x10000 != 0 {
-        return if exists { -ENOTDIR } else { -ENOENT }; // O_DIRECTORY
+        return if exists { -ENOTDIR } else { missing() }; // O_DIRECTORY
     }
     // ท่อมีชื่อ / socket / device บนดิสก์
     let special = if exists && text.is_none() { FS.lock().stat(&path).ok().filter(|e| e.special != 0) } else { None };
@@ -2101,7 +2106,7 @@ fn open(folder: u64, name: u64, flags: u64, mode: u64) -> i64 {
     if text.is_some() {
     } else if !exists {
         if !create {
-            return -ENOENT;
+            return missing();
         }
         if let Err(e) = fs::write_any(&path, &[]) {
             return errno(e);
