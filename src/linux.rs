@@ -1422,10 +1422,12 @@ fn exec(path: u64, argv: u64, envp: u64) -> Result<(u64, u64, u64), i64> {
         serial_println!("linux: exec {}: {}", path, why);
         -ENOEXEC
     })?;
+    // /proc/self/exe = ที่อยู่จริงของโปรแกรม ไม่ใช่ทางลัดที่ใช้เปิด: โปรแกรมหาไฟล์ของตัวเองจากตรงนี้ (Discord)
+    let exe = FS.lock().real(&path, true).into_owned();
     // ผ่านจุดนี้แล้วล้มเหลวไม่ได้อีก
     let space = image.space;
     let closed = state(|s| {
-        s.exe = path.clone();
+        s.exe = exe;
         s.line = Arc::from(line);
         if s.ids.user[1] != 0 {
             s.cage.caps = 0; // สิทธิ์พิเศษไม่ติดไปกับโปรแกรมใหม่
@@ -1502,7 +1504,7 @@ fn trace_after(number: u64, args: [u64; 5], result: i64) {
         Some(list) => list.split(',').any(|n| n.parse() == Ok(number)),
     };
     if shown {
-        let path = if matches!(number, 59 | 257 | 262 | 269 | 439 | 89 | 21) { text_at(args[matches!(number, 257 | 262 | 269 | 439) as usize]).unwrap_or_default() } else { String::new() };
+        let path = if matches!(number, 59 | 257 | 262 | 267 | 269 | 332 | 439 | 89 | 21) { text_at(args[matches!(number, 257 | 262 | 267 | 269 | 332 | 439) as usize]).unwrap_or_default() } else { String::new() };
         serial_println!("[{} {}] {}({:x}, {:x}, {:x}, {:x}, {:x}) = {} {}", crate::pic::ticks(), tasks::current_id(), number, args[0], args[1], args[2], args[3], args[4], result, path);
     }
 }
@@ -1848,6 +1850,7 @@ pub fn prepare(elf: &[u8], path: &str, cwd: &str, line: &str) -> Result<(Arc<Spa
     // เปิดจากไฟล์ = ใช้ RAM ร่วมกับ page cache โปรแกรมที่ฝังมากับ OS ไม่มีไฟล์ ใช้เนื้อที่ให้มา
     let file = Arc::new(fs::open_handle(&exe).ok().filter(|h| h.len() == elf.len()).unwrap_or_else(|| fs::Handle::text(elf.to_vec())));
     let program = build(&file, &exe, &root, &words, &environment)?;
+    let exe = FS.lock().real(&exe, true).into_owned(); // ที่อยู่จริง เหมือนใน exec
     let terminal = || Some(Fd::new(Object::Terminal(tasks::current_id()), 2));
     let pid = tasks::current_id();
     process::set_vt(pid);

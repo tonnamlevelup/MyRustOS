@@ -935,6 +935,7 @@ __attribute__((used)) static void start(u64 *sp) {
     if (argc > 1) { say("      arguments:"); for (int i = 1; i < argc; i++) { say(" ["); say(argv[i]); say("]"); } say("\n"); }
 
     if (argc > 1 && same(argv[1], "exec-child")) S1(231, 77);
+    if (argc > 1 && same(argv[1], "exec-link")) { char me[300] = {0}; long n = S3(89, "/proc/self/exe", me, 299); S1(231, n > 0 && !same(me, "/tmp/lt-link") ? 78 : 1); }
     char name[390];
     check("uname", S1(63, name) == 0 && same(name, "Linux"), 0);
     register u64 keep __asm__("r12") = 0x1234567890abcdef;
@@ -1084,6 +1085,15 @@ __attribute__((used)) static void start(u64 *sp) {
         pid = S0(57);
         if (pid == 0) { const char *a[3] = {argv[0], "exec-child", 0}; S3(59, argv[0], a, envp); S1(231, 1); }
         check("exec a new program", status_of(pid) == 77 << 8, 0);
+        char me[300] = {0}; /* started through a link, a program must still learn where it really is (Discord looks for its files there) */
+        S3(89, "/proc/self/exe", me, 299);
+        S1(87, "/tmp/lt-link");
+        long linked = S2(88, me, "/tmp/lt-link"), st;
+        pid = S0(57);
+        if (pid == 0) { const char *a[3] = {here("/tmp/lt-link"), here("exec-link"), 0}; S3(59, "/tmp/lt-link", a, envp); S1(231, 2); }
+        st = status_of(pid);
+        S1(87, "/tmp/lt-link");
+        check("/proc/self/exe is the program, not the link to it", linked == 0 && st == 78 << 8, st >> 8);
     }
     pid = S0(57);
     if (pid == 0) { S3(59, "/no/such/program", argv, envp); S1(231, 3); }
