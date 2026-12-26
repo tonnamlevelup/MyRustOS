@@ -39,6 +39,7 @@ pub fn chosen(closing: bool) -> Motion {
     MOTIONS[CHOSEN[closing as usize].load(Ordering::Relaxed) as usize % MOTIONS.len()].0
 }
 
+// ในไฟล์: "fly genie wobbly" = ตอนเปิด ตอนปิด ตอนลาก
 pub fn load() {
     let path = crate::fs::join(&crate::users::home(), FILE);
     let text = crate::fs::FS.lock().read(&path).map(|d| d.to_vec()).unwrap_or_default();
@@ -48,13 +49,23 @@ pub fn load() {
         let at = words.next().and_then(|w| NAMES.iter().position(|n| *n == w)).unwrap_or(i);
         slot.store(at as u8, Ordering::Relaxed);
     }
+    crate::wobble::ON.store(words.next() != Some("plain"), Ordering::Relaxed);
 }
 
 pub fn choose(closing: bool, motion: usize) {
     CHOSEN[closing as usize].store(motion as u8, Ordering::Relaxed);
+    save();
+}
+
+pub fn choose_wobble(on: bool) {
+    crate::wobble::ON.store(on, Ordering::Relaxed);
+    save();
+}
+
+fn save() {
     let [open, close] = [0, 1].map(|i| NAMES[CHOSEN[i].load(Ordering::Relaxed) as usize % NAMES.len()]);
     let path = crate::fs::join(&crate::users::home(), FILE);
-    let _ = crate::fs::FS.lock().write(&path, alloc::format!("{} {}\n", open, close).as_bytes(), false);
+    let _ = crate::fs::FS.lock().write(&path, alloc::format!("{} {} {}\n", open, close, if crate::wobble::on() { "wobbly" } else { "plain" }).as_bytes(), false);
 }
 
 // ---------- รูปทรง ----------

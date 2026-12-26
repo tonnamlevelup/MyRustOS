@@ -24,7 +24,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 pub const PIXEL_WIDTH: i32 = 686;
-pub const PIXEL_HEIGHT: i32 = 540;
+pub const PIXEL_HEIGHT: i32 = 580;
 
 const SIDE_W: i32 = 70; // เนื้อหาของหน้าเริ่มที่ x นี้ (ซ้ายเป็นปุ่มย้อนกลับ)
 const TOP_H: i32 = 52; // แถบค้นหาของหน้าแรก
@@ -61,7 +61,7 @@ const PAGES: [(Page, &str, Icon, &str); 9] = [
     // หน้า, ชื่อ, ไอคอน, คำอื่นที่คนอาจพิมพ์ค้น
     (Page::Accounts, "Accounts", Icon::Accounts, "user password login lock"),
     (Page::Display, "Display", Icon::Display, "screen resolution monitor"),
-    (Page::Personalization, "Personalization", Icon::Palette, "wallpaper background theme font text dark light animation genie zoom effects open close"),
+    (Page::Personalization, "Personalization", Icon::Palette, "wallpaper background theme font text dark light animation genie zoom effects open close wobbly drag"),
     (Page::Network, "Network", Icon::Network, "internet dns ip lan wifi"),
     (Page::Sound, "Sound", Icon::Sound, "volume speaker audio mute"),
     (Page::Bluetooth, "Bluetooth", Icon::Bluetooth, "wireless mouse headphones"),
@@ -93,6 +93,7 @@ pub enum Action {
     LookChanged, // สลับฟอนต์หรือธีม ต้องวาดใหม่ทั้งจอ
     LanguageChanged, // ป้ายภาษาบนแถบบนต้องวาดใหม่
     Motion(bool),    // เลือกแอนิเมชันใหม่ (true = ตอนปิด): เล่นให้ดู
+    Wobble,          // เปิด/ปิดหน้าต่างนุ่ม
 }
 
 type Answer = Arc<SpinLock<Option<Result<String, String>>>>;
@@ -289,7 +290,7 @@ impl Settings {
         Rect::new(b.x + col * (w + 12), b.y + 70 + row * 130, w, 96)
     }
 
-    // ตัวเลือกใต้ภาพพื้นหลัง: แถว row (ตัวอักษร, ธีม, ตอนเปิด, ตอนปิด) ช่องที่ i
+    // ตัวเลือกใต้ภาพพื้นหลัง: แถว row (ตัวอักษร, ธีม, ตอนเปิด, ตอนปิด, ตอนลาก) ช่องที่ i
     fn look_rect(&self, row: i32, i: usize) -> Rect {
         let b = self.body();
         Rect::new(b.x + 142 + i as i32 * 112, b.y + 334 + row * 40, 108, 34)
@@ -638,6 +639,10 @@ impl Settings {
                 if let Some(i) = (0..2).find(|&i| self.look_rect(1, i).contains(x, y)) {
                     crate::theme_choice::choose(i == 1);
                     return Some(Action::LookChanged);
+                }
+                if let Some(i) = (0..2).find(|&i| self.look_rect(4, i).contains(x, y)) {
+                    crate::anim::choose_wobble(i == 0);
+                    return Some(Action::Wobble);
                 }
                 for closing in [false, true] {
                     if let Some(i) = (0..MOTIONS.len()).find(|&i| self.look_rect(2 + closing as i32, i).contains(x, y)) {
@@ -997,12 +1002,13 @@ impl Settings {
 
     fn draw_looks(&self, c: &mut Canvas, x: i32, y: i32, b: Rect) {
         let motion = |closing: bool| MOTIONS.map(|(m, name)| (name, crate::anim::chosen(closing) == m));
-        let (smooth, light) = (crate::smooth::on(), crate::theme::light());
-        let rows: [(&str, &[(&str, bool)], &str); 4] = [
+        let (smooth, light, wobbly) = (crate::smooth::on(), crate::theme::light(), crate::wobble::on());
+        let rows: [(&str, &[(&str, bool)], &str); 5] = [
             ("Text", &[("Smooth", smooth), ("Pixel", !smooth)], "Terminal and Editor: pixels"),
             ("Theme", &[("Dark", !light), ("Light", light)], "Terminal: always dark"),
             ("Opening an app", &motion(false), ""),
             ("Closing an app", &motion(true), ""),
+            ("Dragging", &[("Wobbly", wobbly), ("Plain", !wobbly)], "Windows bend like jelly"),
         ];
         for (row, (label, choices, note)) in rows.into_iter().enumerate() {
             let at = |i: usize| {

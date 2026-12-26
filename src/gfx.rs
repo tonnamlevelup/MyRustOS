@@ -407,6 +407,47 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    // สามเหลี่ยมหนึ่งอันจากภาพที่ถูกบิด (wobble.rs): แต่ละมุม = (x, y บนจอ, x, y ในภาพ)
+    // color ได้ (x, y ในภาพ, สีเดิมบนจอ) คืนสีใหม่ None = จุดนี้ไม่ต้องวาด
+    // จุดภาพเป็นของสามเหลี่ยมที่คลุม "กลางจุด" เท่านั้น สามเหลี่ยมที่ชนกันจึงไม่มีรอยแยกและไม่ทับกัน
+    pub fn fill_triangle(&mut self, mut t: [(f32, f32, f32, f32); 3], color: impl Fn(i32, i32, u32) -> Option<u32>) {
+        t.sort_unstable_by(|a, b| a.1.total_cmp(&b.1)); // บนลงล่าง
+        let [a, b, c] = t;
+        let area = (b.0 - a.0) * (c.1 - a.1) - (c.0 - a.0) * (b.1 - a.1);
+        if area.abs() < 0.001 {
+            return;
+        }
+        let up = |v: f32| {
+            let n = v as i32; // ปัดขึ้น
+            if (n as f32) < v { n + 1 } else { n }
+        };
+        // ขยับไปทางขวาหนึ่งจุด (หรือลงหนึ่งแถว) ตำแหน่งในภาพเปลี่ยนไปเท่าไร: เท่ากันทั้งสามเหลี่ยม
+        let slope = |p: f32, q: f32| ((p * (c.1 - a.1) - q * (b.1 - a.1)) / area, (q * (b.0 - a.0) - p * (c.0 - a.0)) / area);
+        let ((ux, uy), (vx, vy)) = (slope(b.2 - a.2, c.2 - a.2), slope(b.3 - a.3, c.3 - a.3));
+        let along = |p: (f32, f32, f32, f32), q: (f32, f32, f32, f32), y: f32| p.0 + (q.0 - p.0) * (y - p.1) / (q.1 - p.1);
+        for y in up(a.1 - 0.5).max(self.clip.y)..up(c.1 - 0.5).min(self.clip.bottom()) {
+            let middle = y as f32 + 0.5;
+            let (p, q) = (along(a, c, middle), if middle < b.1 { along(a, b, middle) } else { along(b, c, middle) });
+            let (x0, x1) = (up(p.min(q) - 0.5).max(self.clip.x), up(p.max(q) - 0.5).min(self.clip.right()));
+            if x0 >= x1 {
+                continue;
+            }
+            let (dx, dy) = (x0 as f32 + 0.5 - a.0, middle - a.1);
+            // เลข 16.16: เดินทีละจุดด้วยการบวกอย่างเดียว
+            let fixed = |v: f32| (v * 65536.0) as i32;
+            let (mut u, mut v) = (fixed(a.2 + dx * ux + dy * uy), fixed(a.3 + dx * vx + dy * vy));
+            let (du, dv) = (fixed(ux), fixed(vx));
+            let start = self.at(x0, y);
+            for pixel in &mut self.pixels[start..start + (x1 - x0) as usize] {
+                if let Some(value) = color(u >> 16, v >> 16, *pixel) {
+                    *pixel = value;
+                }
+                u = u.wrapping_add(du);
+                v = v.wrapping_add(dv);
+            }
+        }
+    }
+
     // ผสมสีลงแถว y ตั้งแต่ x0 ถึงก่อน x1 (alpha 0-256) สีของแต่ละจุดถามจาก color (ภาพที่ถูกบิด: anim.rs)
     pub fn blend_run(&mut self, y: i32, x0: i32, x1: i32, alpha: u32, color: impl Fn(i32) -> u32) {
         let r = Rect::new(x0, y, x1 - x0, 1).intersect(self.clip);

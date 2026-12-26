@@ -19,8 +19,9 @@ use crate::framebuffer::Screen;
 use crate::gfx::{Canvas, PixelFormat, Rect, Rgb, ROUND};
 use crate::h264::Picture;
 use crate::spin::SpinLock;
-use crate::virgl::{self, List, Look, Pen, Quad, Texture};
+use crate::virgl::{self, List, Look, Pen, Quad, Texture, Warp};
 use crate::virtio_gpu;
+use crate::wobble::Bend;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -142,6 +143,8 @@ pub enum Item {
     Video { id: u64, rect: Rect, window: Rect, radius: i32 },
     // ส่วนหนึ่งของหน้าต่างที่ต้องอยู่เหนือวิดีโอ (แถบควบคุม)
     Patch { id: u64, window: Rect, rect: Rect, radius: i32 },
+    // ของที่ตามมาทุกอย่างอยู่บนผิวโค้งนี้ (หน้าต่างที่กำลังแกว่ง) จนกว่าจะเจอ Bend(None)
+    Bend(Option<Bend>),
     // ภาพนิ่งของหน้าต่างที่กำลังเปิด/ปิด/ย่อ และเงาของมัน
     Shot { place: Place, alpha: f32 },
     ShotShadow { place: Place, alpha: f32 },
@@ -162,6 +165,7 @@ pub struct Composer {
     windows: Vec<(u64, Layer)>,
     films: Vec<(u64, Film)>,
     shot: Option<Layer>, // ภาพนิ่งของหน้าต่างที่กำลังเปิด/ปิด/ย่อ
+    warp: Warp, // Item::Bend ล่าสุด
     pointer: Option<Layer>,
     graves: Graves,
 }
@@ -251,7 +255,7 @@ impl Composer {
         let (target, base, sheet, white, blur) = parts;
         Ok(Composer {
             list, pen, width, height, target, base, sheet, white, blur,
-            sheet_areas: Vec::new(), windows: Vec::new(), films: Vec::new(), shot: None, pointer: None, graves: Graves::default(),
+            sheet_areas: Vec::new(), windows: Vec::new(), films: Vec::new(), shot: None, warp: Warp::None, pointer: None, graves: Graves::default(),
         })
     }
 
@@ -504,12 +508,13 @@ impl Composer {
 
     fn put(&mut self, item: &Item) {
         let size = (self.width, self.height);
-        let (list, pen) = (&mut self.list, &mut self.pen);
+        let (list, pen, warp) = (&mut self.list, &mut self.pen, self.warp);
         match *item {
+            Item::Bend(bend) => self.warp = bend.map_or(Warp::None, Warp::Bend),
             Item::Shadow { rect, radius, blur, down, alpha } => {
                 let r = blur + down;
                 let mut q = Quad::new(Rect::new(rect.x - r, rect.y - r, rect.w + 2 * r, rect.h + 2 * r));
-                (q.shape, q.radius, q.alpha) = (rect, radius as f32, alpha);
+                (q.shape, q.radius, q.alpha, q.warp) = (rect, radius as f32, alpha, warp);
                 q.extra = [blur as f32, down as f32, 0.0, 0.0];
                 pen.draw(list, Look::Shadow, size, &[q]);
             }
@@ -517,7 +522,7 @@ impl Composer {
                 let Some((_, layer)) = self.windows.iter().find(|(i, _)| *i == id) else { return };
                 let mut q = Quad::new(rect);
                 q.from = layer.from(Rect::new(0, 0, rect.w, rect.h));
-                q.radius = radius as f32;
+                (q.radius, q.warp) = (radius as f32, warp);
                 list.sources(&[&layer.texture]);
                 pen.draw(list, Look::Window, size, &[q]);
             }
@@ -532,14 +537,14 @@ impl Composer {
                 let Some((_, layer)) = self.windows.iter().find(|(i, _)| *i == id) else { return };
                 let mut q = Quad::new(rect);
                 q.from = layer.from(Rect::new(rect.x - window.x, rect.y - window.y, rect.w, rect.h));
-                (q.radius, q.alpha) = (radius as f32, 0.86);
+                (q.radius, q.alpha, q.warp) = (radius as f32, 0.86, warp);
                 list.sources(&[&layer.texture]);
                 pen.draw(list, Look::Window, size, &[q]);
             }
             Item::Video { id, rect, window, radius } => {
                 let Some((_, film)) = self.films.iter().find(|(i, _)| *i == id) else { return };
                 let mut q = Quad::new(rect);
-                (q.from, q.extra, q.shape, q.radius) = (film.from, film.colors, window, radius as f32);
+                (q.from, q.extra, q.shape, q.radius, q.warp) = (film.from, film.colors, window, radius as f32, warp);
                 let [y, u, v] = &film.textures;
                 list.sources(&[y, u, v]);
                 pen.draw(list, Look::Video, size, &[q]);
@@ -549,22 +554,22 @@ impl Composer {
                 list.sources(&[&layer.texture]);
                 let (rect, view) = match place {
                     Place::Funnel(f) => return pen.draw(list, Look::Funnel, size, &[Quad::funnel(&f, alpha)]),
-                    Place::Tilted(view) => (view.rect, Some(view)),
-                    Place::Flat(rect) => (rect, None),
+                    Place::Tilted(view) => (view.rect, Warp::View(view)),
+                    Place::Flat(rect) => (rect, Warp::None),
                 };
                 let mut q = Quad::new(rect);
-                (q.radius, q.alpha, q.view) = (ROUND as f32, alpha, view);
+                (q.radius, q.alpha, q.warp) = (ROUND as f32, alpha, view);
                 pen.draw(list, Look::Window, size, &[q]);
             }
             Item::ShotShadow { place, alpha } => {
                 let (rect, view) = match place {
-                    Place::Tilted(view) => (view.rect, Some(view)),
-                    _ => (place.bounds(), None),
+                    Place::Tilted(view) => (view.rect, Warp::View(view)),
+                    _ => (place.bounds(), Warp::None),
                 };
                 let (blur, down) = (34, 14); // เท่ากับเงาของหน้าต่างที่ใช้อยู่
                 let r = blur + down;
                 let mut q = Quad::new(Rect::new(rect.x - r, rect.y - r, rect.w + 2 * r, rect.h + 2 * r));
-                (q.shape, q.radius, q.alpha, q.view) = (rect, ROUND as f32, 0.46 * alpha, view);
+                (q.shape, q.radius, q.alpha, q.warp) = (rect, ROUND as f32, 0.46 * alpha, view);
                 q.extra = [blur as f32, down as f32, 0.0, 0.0];
                 pen.draw(list, Look::Shadow, size, &[q]);
             }

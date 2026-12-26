@@ -25,6 +25,7 @@ use crate::framebuffer::Screen;
 use crate::files::{self, Files};
 use crate::fs::FS;
 use crate::anim::{Anim, Meter, Motion};
+use crate::wobble::{self, Wobble};
 use crate::gfx::{text_width, Canvas, PixelFormat, Rect, Rgb, ARROW, ARROW_HEIGHT, ARROW_WIDTH};
 use crate::theme::Tone;
 use crate::keyboard::Key;
@@ -594,10 +595,12 @@ pub struct Desktop {
     start_open: bool,
     bar_menu: Option<usize>, // เมนูไหนของแถบบนที่กางอยู่ (LOGO_MENU = โลโก้)
     anim: Option<Anim>,
+    wobbles: Vec<Wobble>, // หน้าต่างที่กำลังแกว่งจากการลาก
     meter: Meter,
     dock_zoom: i32, // Dock กำลังขยายแค่ไหน 0-256 (ค่อย ๆ เปลี่ยนตอนเมาส์เข้า/ออก)
     dock_x: i32,    // เมาส์อยู่ตรงไหนของ Dock
     dock_slow: u32,
+    wobble_slow: u32,
     dock_time: u64,
     pixel_format: Option<PixelFormat>, // แบบสีของจอ (รู้หลังวาดครั้งแรก)
     start_search: String,
@@ -683,10 +686,12 @@ impl Desktop {
             start_open: false,
             bar_menu: None,
             anim: None,
+            wobbles: Vec::new(),
             meter: Meter::new(),
             dock_zoom: 0,
             dock_x: 0,
             dock_slow: 0,
+            wobble_slow: 0,
             dock_time: 0,
             pixel_format: None,
             start_search: String::new(),
@@ -747,6 +752,7 @@ impl Desktop {
     // จอเปลี่ยนขนาด: จัดหน้าต่างและไอคอนให้อยู่ในจอใหม่ทั้งหมด
     pub fn screen_resized(&mut self, layout: crate::display::Layout) {
         let (width, height) = layout.main;
+        self.wobbles.clear();
         self.anim = None;
         // หน้าต่างที่อยู่บนจอที่สองยังอยู่บนจอที่สอง ถ้ายังมีจอนั้น
         let on_second: Vec<bool> = self.windows.iter().map(|w| w.as_ref().is_some_and(|w| self.monitor_of(w.rect) == 1)).collect();
@@ -818,6 +824,7 @@ impl Desktop {
         self.sound_menu_open = false;
         self.drag = None;
         self.snap = None;
+        self.wobbles.clear();
         self.anim = None;
         self.login = Some(Login::lock(&self.user));
         self.mark_all();
@@ -887,6 +894,7 @@ impl Desktop {
         self.home.clear();
         self.wallpaper = 0;
         crate::smooth::set(true);
+        self.wobbles.clear();
         self.anim = None; // ภาพหน้าต่างของคนเก่า
         self.mark_all();
     }
@@ -1364,6 +1372,15 @@ impl Desktop {
             Some(settings::Action::Wallpaper(i)) => self.set_wallpaper(i),
             Some(settings::Action::LookChanged) => self.mark_all(),
             Some(settings::Action::Motion(closing)) => self.show_motion(closing),
+            Some(settings::Action::Wobble) => {
+                self.stop_wobbles();
+                if let Some(id) = self.top_of_order().and_then(|s| self.windows[s].as_ref()).map(|w| (w.id, w.rect)).filter(|_| wobble::on()) {
+                    // แกว่งให้ดูหนึ่งที
+                    let mut w = Wobble::new(id.0, id.1);
+                    w.push();
+                    self.wobbles.push(w);
+                }
+            }
             Some(settings::Action::LanguageChanged) => self.mark_sheet(self.target_rect(Target::Language)),
             None => {}
         }
@@ -1837,10 +1854,14 @@ impl Desktop {
 
     // ภาพของหน้าต่างบนสุด ไว้ใช้ทำแอนิเมชัน (None = ไม่ทำ: ไม่ใช่บานบนสุด, เครื่องช้า, หน่วยความจำเหลือน้อย)
     fn picture_of(&mut self, slot: usize) -> Option<(Vec<u32>, (usize, usize))> {
-        let format = self.pixel_format?;
         if self.login.is_some() || self.top_of_order() != Some(slot) || !self.meter.allowed() {
             return None;
         }
+        self.photograph(slot, true)
+    }
+
+    fn photograph(&mut self, slot: usize, focused: bool) -> Option<(Vec<u32>, (usize, usize))> {
+        let format = self.pixel_format?;
         let win = self.windows.get_mut(slot)?.as_mut().filter(|w| !w.minimized && !w.popup())?;
         let real = (win.rect, win.placement);
         let (w, h) = (real.0.w.max(1) as usize, real.0.h.max(1) as usize);
@@ -1851,7 +1872,7 @@ impl Desktop {
         // วาดที่มุม (0, 0) ของภาพ แบบไม่มีเงาและมุมโค้ง (สองอย่างนั้นวาดสดทุกเฟรม) แล้วคืนค่าเดิม
         win.rect = Rect::new(0, 0, real.0.w, real.0.h);
         win.placement = Placement::Maximized;
-        draw_window(&mut Canvas::new(&mut pixels, w, h, w, format), win, true, None, true);
+        draw_window(&mut Canvas::new(&mut pixels, w, h, w, format), win, focused, None, true);
         (win.rect, win.placement) = real;
         Some((pixels, (w, h)))
     }
@@ -2214,6 +2235,7 @@ impl Desktop {
         let mut shifted = NO_RECT;
         let mut new_drag = None;
         let mut snap = None;
+        let mut shaken = None;
         match drag {
             Drag::Volume => {
                 self.slide_volume();
@@ -2238,8 +2260,10 @@ impl Desktop {
                     let x = (px - offset_x).clamp(-(win.rect.w - 80), width - 80);
                     let y = (py - offset_y).clamp(work.y, work.bottom() - TITLE_HEIGHT);
                     if x != win.rect.x || y != win.rect.y {
+                        let (id, from) = (win.id, win.rect);
                         win.set_rect(Rect::new(x, y, win.rect.w, win.rect.h));
                         shifted = old.union(win.area());
+                        shaken = Some((id, from, offset_x, offset_y));
                     }
                 }
                 // ชนขอบจอ = เตรียม snap (ปล่อยเมาส์แล้วค่อยวาง)
@@ -2340,6 +2364,9 @@ impl Desktop {
         if new_drag.is_some() {
             self.drag = new_drag;
         }
+        if let Some((id, from, x, y)) = shaken {
+            self.wobble(id, from, x, y);
+        }
         if self.drag_carries_files() {
             // ถังขยะใน Dock สว่างขึ้นตอนลากของมาชี้ (วาดใหม่แค่ส่วนถัง + ป้าย)
             let trash = self.target_rect(Target::Trash);
@@ -2353,6 +2380,61 @@ impl Desktop {
         }
         self.mark_moved(shifted);
         self.mark(changed);
+    }
+
+    // หน้าต่างเพิ่งถูกลากออกจากกรอบ from โดยจับที่ (x, y) ของมัน: เริ่มแกว่ง (หรือแกว่งต่อ)
+    fn wobble(&mut self, id: u64, from: Rect, x: i32, y: i32) {
+        if !wobble::on() || !self.meter.allowed() {
+            return;
+        }
+        let at = self.wobbles.iter().position(|w| w.id == id).unwrap_or_else(|| {
+            if self.wobbles.is_empty() {
+                self.wobble_slow = 0;
+            }
+            self.wobbles.push(Wobble::new(id, from));
+            self.wobbles.len() - 1
+        });
+        self.wobbles[at].grab(x, y);
+    }
+
+    fn stop_wobbles(&mut self) {
+        for w in core::mem::take(&mut self.wobbles) {
+            self.mark_moved(shadow_area(w.bend().bounds()));
+        }
+    }
+
+    // ทุก tick: สปริงเดินไปตามเวลา
+    fn step_wobbles(&mut self) {
+        if self.wobbles.is_empty() {
+            return;
+        }
+        if !self.meter.allowed() {
+            return self.stop_wobbles(); // เครื่องวาดไม่ทัน
+        }
+        let mut area = NO_RECT;
+        for mut w in core::mem::take(&mut self.wobbles) {
+            area = area.union(shadow_area(w.bend().bounds()));
+            let slot = self.windows.iter().position(|win| matches!(win, Some(win) if win.id == w.id && !win.minimized && win.placement == Placement::Normal));
+            let Some((slot, rect)) = slot.and_then(|s| Some((s, self.windows[s].as_ref()?.rect))) else { continue };
+            area = area.union(shadow_area(rect));
+            if !w.step(rect) {
+                continue; // นิ่งแล้ว: กลับไปวาดแบบปกติ
+            }
+            area = area.union(shadow_area(w.bend().bounds()));
+            // CPU วาดเอง: บิดจากภาพถ่าย ถ่ายใหม่ 10 ครั้งต่อวินาทีเผื่อเนื้อข้างในเปลี่ยน (การ์ดจอมีภาพสดอยู่แล้ว)
+            let now = crate::pic::ticks();
+            if !self.layered && (w.picture.is_empty() || now >= w.taken + 10) {
+                let focused = self.active_window() == Some(slot);
+                let Some(picture) = self.photograph(slot, focused) else { continue };
+                (w.picture, w.taken) = (picture.0, now);
+            }
+            self.wobbles.push(w);
+        }
+        self.mark_moved(area);
+    }
+
+    fn wobble_of(&self, win: &Window) -> Option<&Wobble> {
+        self.wobbles.iter().find(|w| w.id == win.id)
     }
 
     // กำลังลากไฟล์อยู่ (ไอคอนหรือแถวใน Files) และขยับพ้นระยะคลิกแล้ว
@@ -3531,6 +3613,7 @@ impl Desktop {
 
     pub fn animate(&mut self, now: u64) {
         self.step_anim();
+        self.step_wobbles();
         let ticks = now.saturating_sub(self.dock_time).min(4) as i32;
         self.dock_time = now;
         if ticks > 0 {
@@ -3769,10 +3852,11 @@ impl Desktop {
                 self.pixel_format = Some(screen.format());
                 self.meter.start();
             }
-            if self.anim.is_some() || self.dock_zoom > 0 {
+            if self.anim.is_some() || self.dock_zoom > 0 || !self.wobbles.is_empty() {
                 let late = self.meter.frame(crate::anim::cycles() - began);
                 let slow = match &mut self.anim {
                     Some(anim) => &mut anim.slow,
+                    None if !self.wobbles.is_empty() => &mut self.wobble_slow,
                     None => &mut self.dock_slow,
                 };
                 *slow += late as u32;
@@ -3872,10 +3956,11 @@ impl Desktop {
 
         let hidden = self.anim.as_ref().and_then(|a| a.slot); // กำลังเคลื่อนไหวอยู่: วางภาพนิ่งแทน
         let shown: Vec<usize> = if locked { Vec::new() } else { self.order.iter().copied().filter(|&s| Some(s) != hidden && matches!(&self.windows[s], Some(w) if !w.minimized)).collect() };
+        let bent: Vec<u64> = self.wobbles.iter().map(|w| w.id).collect(); // บานที่กำลังแกว่งบังไม่มิด: รูปร่างไม่ตรงกรอบ
         // ส่วนนี้มีหน้าต่างบานเดียวบังมิดไหม (ตั้งแต่ลำดับ above ขึ้นไป): ยังไม่ต้องวาด รอจนโผล่
         let covered = |windows: &[Option<Window>], r: Rect, above: usize| {
             shown[above..].iter().filter_map(|&s| windows[s].as_ref()).any(|w| {
-                !w.see_through() && w.rect.intersect(r) == r && (w.placement != Placement::Normal || crate::gfx::corners(w.rect).iter().all(|q| q.intersect(r).is_empty()))
+                !w.see_through() && !bent.contains(&w.id) && w.rect.intersect(r) == r && (w.placement != Placement::Normal || crate::gfx::corners(w.rect).iter().all(|q| q.intersect(r).is_empty()))
             })
         };
         let base = self.base_stale;
@@ -3911,6 +3996,10 @@ impl Desktop {
                 continue;
             }
             let radius = if win.placement == Placement::Normal { crate::gfx::ROUND } else { 0 };
+            let bend = self.wobble_of(win).map(|w| w.bend());
+            if bend.is_some() {
+                items.push(Item::Bend(bend));
+            }
             if radius > 0 {
                 let (blur, down, alpha) = if focused { (34, 14, 0.46) } else { (20, 7, 0.32) };
                 items.push(Item::Shadow { rect, radius, blur, down, alpha });
@@ -3924,6 +4013,9 @@ impl Desktop {
                     items.push(Item::Video { id, rect: at(area), window: rect, radius });
                     items.extend(v.over_picture().into_iter().map(|r| Item::Patch { id, window: rect, rect: at(r), radius: 12 }));
                 }
+            }
+            if bend.is_some() {
+                items.push(Item::Bend(None));
             }
         }
         match &self.anim {
@@ -3964,10 +4056,11 @@ impl Desktop {
             self.pixel_format = Some(screen.format());
             self.meter.start();
         }
-        if self.anim.is_some() || self.dock_zoom > 0 {
+        if self.anim.is_some() || self.dock_zoom > 0 || !self.wobbles.is_empty() {
             let late = self.meter.frame(used);
             let slow = match &mut self.anim {
                 Some(anim) => &mut anim.slow,
+                None if !self.wobbles.is_empty() => &mut self.wobble_slow,
                 None => &mut self.dock_slow,
             };
             *slow += late as u32;
@@ -4121,7 +4214,7 @@ impl Desktop {
         // หน้าต่างบนสุดที่บังส่วนนี้มิด: เริ่มวาดจากบานนั้นเลย ของข้างใต้มองไม่เห็นอยู่แล้ว
         let area = c.clip();
         let covers = |&&slot: &&usize| {
-            matches!(&self.windows[slot], Some(w) if !w.minimized && !w.see_through() && w.rect.intersect(area) == area
+            matches!(&self.windows[slot], Some(w) if !w.minimized && !w.see_through() && w.rect.intersect(area) == area && self.wobble_of(w).is_none()
                 && (w.placement != Placement::Normal || crate::gfx::corners(w.rect).iter().all(|q| q.intersect(area).is_empty())))
         };
         let hidden = self.anim.as_ref().and_then(|a| a.slot); // กำลังเคลื่อนไหวอยู่: วาดเป็นภาพแทน
@@ -4134,8 +4227,16 @@ impl Desktop {
         let focused = self.active_window();
         for &slot in self.order[first.unwrap_or(0)..].iter() {
             if let Some(win) = &self.windows[slot] {
-                if !win.minimized && Some(slot) != hidden {
-                    draw_window(c, win, focused == Some(slot), self.hot, false);
+                if win.minimized || Some(slot) == hidden {
+                    continue;
+                }
+                match self.wobble_of(win).filter(|w| !w.picture.is_empty()) {
+                    Some(w) => {
+                        let bend = w.bend();
+                        wobble::shadow(c, &bend);
+                        wobble::draw(c, &bend, &w.picture);
+                    }
+                    None => draw_window(c, win, focused == Some(slot), self.hot, false),
                 }
             }
         }

@@ -16,6 +16,7 @@
 
 use crate::anim::{cycles, micros, Funnel, Place, View};
 use crate::gfx::Rect;
+use crate::wobble::Bend;
 use crate::virtio_gpu::{self, CONTEXT};
 use alloc::format;
 use alloc::string::String;
@@ -529,12 +530,20 @@ pub struct Quad {
     pub radius: f32,
     pub alpha: f32,
     pub extra: [f32; 4],
-    pub view: Option<View>, // มองเอียงแบบสามมิติ (area ยังเป็นพิกัดตอนแบน)
+    pub warp: Warp, // area ยังเป็นพิกัดตอนแบนเสมอ
+}
+
+// สี่เหลี่ยมนี้ถูกบิดยังไงก่อนขึ้นจอ
+#[derive(Clone, Copy)]
+pub enum Warp {
+    None,
+    View(View), // มองเอียงแบบสามมิติ (anim.rs)
+    Bend(Bend), // ผิวโค้ง (wobble.rs): ต้องแบ่งเป็นช่องเล็ก ๆ เพราะการ์ดรู้จักแค่สามเหลี่ยมแบน
 }
 
 impl Quad {
     pub fn new(area: Rect) -> Quad {
-        Quad { area, from: [0.0, 0.0, 1.0, 1.0], shape: area, radius: 0.0, alpha: 1.0, extra: [0.0; 4], view: None }
+        Quad { area, from: [0.0, 0.0, 1.0, 1.0], shape: area, radius: 0.0, alpha: 1.0, extra: [0.0; 4], warp: Warp::None }
     }
 
     // ใช้กับ Look::Funnel
@@ -549,13 +558,13 @@ impl Quad {
             radius: 1.0 / (f.y1 - f.y0),
             alpha,
             extra: [f.left, f.width, f.pull.0, f.pull.1],
-            view: None,
+            warp: Warp::None,
         }
     }
 }
 
 const FLOATS: usize = 16; // ต่อจุดมุม
-const MOST_QUADS: usize = 512;
+const MOST_QUADS: usize = 1536; // หน้าต่างที่โค้งหนึ่งบาน + เงาใช้ได้ถึง 384
 
 pub struct Pen {
     shaders: [u32; 9],
@@ -617,8 +626,8 @@ impl Pen {
 
     // วาดสี่เหลี่ยมเหล่านี้ด้วย shader เดียวกันและภาพต้นฉบับที่ตั้งไว้ ลงภาพปลายทางขนาด size
     pub fn draw(&mut self, list: &mut List, look: Look, size: (usize, usize), quads: &[Quad]) {
-        let quads = &quads[..quads.len().min(MOST_QUADS - self.used / 6)];
-        if quads.is_empty() {
+        let mut room = MOST_QUADS - self.used / 6;
+        if quads.is_empty() || room == 0 {
             return;
         }
         if self.now != Some(look) {
@@ -631,14 +640,31 @@ impl Pen {
             let (hw, hh) = (q.shape.w as f32 / 2.0, q.shape.h as f32 / 2.0);
             let (cx, cy) = (q.shape.x as f32 + hw, q.shape.y as f32 + hh);
             let [u0, v0, u1, v1] = q.from;
-            for (x, y, u, v) in [(x0, y0, u0, v0), (x1, y0, u1, v0), (x0, y1, u0, v1), (x0, y1, u0, v1), (x1, y0, u1, v0), (x1, y1, u1, v1)] {
-                // การ์ดหาร x y ด้วยค่าที่สี่ (ความลึก) ให้เอง
-                let (sx, sy, depth) = q.view.map_or((x, y, 1.0), |view| view.project(x, y));
-                data.extend([(sx * 2.0 / size.0 as f32 - 1.0) * depth, (sy * 2.0 / size.1 as f32 - 1.0) * depth, 0.0, depth, u, v, x - cx, y - cy, hw, hh, q.radius, q.alpha].map(f32::to_bits));
-                data.extend(q.extra.map(f32::to_bits));
+            let (across, down) = if let Warp::Bend(_) = q.warp { Bend::cells(q.area) } else { (1, 1) };
+            for cell in 0..across * down {
+                if room == 0 {
+                    break;
+                }
+                room -= 1;
+                let (i, j) = (cell % across, cell / across);
+                for (i, j) in [(i, j), (i + 1, j), (i, j + 1), (i, j + 1), (i + 1, j), (i + 1, j + 1)] {
+                    let (a, b) = (i as f32 / across as f32, j as f32 / down as f32);
+                    let (x, y, u, v) = (x0 + (x1 - x0) * a, y0 + (y1 - y0) * b, u0 + (u1 - u0) * a, v0 + (v1 - v0) * b);
+                    // การ์ดหาร x y ด้วยค่าที่สี่ (ความลึก) ให้เอง
+                    let (sx, sy, depth) = match &q.warp {
+                        Warp::None => (x, y, 1.0),
+                        Warp::View(view) => view.project(x, y),
+                        Warp::Bend(bend) => {
+                            let p = bend.at(x, y);
+                            (p.0, p.1, 1.0)
+                        }
+                    };
+                    data.extend([(sx * 2.0 / size.0 as f32 - 1.0) * depth, (sy * 2.0 / size.1 as f32 - 1.0) * depth, 0.0, depth, u, v, x - cx, y - cy, hw, hh, q.radius, q.alpha].map(f32::to_bits));
+                    data.extend(q.extra.map(f32::to_bits));
+                }
             }
         }
-        let count = quads.len() * 6;
+        let count = data.len() / FLOATS;
         // เขียนจุดมุมลงบัฟเฟอร์ของการ์ดในรายการเดียวกับคำสั่งวาด (ที่ใหม่ทุกครั้งในเฟรม ไม่ทับของที่ยังไม่ได้วาด)
         let at = (self.used * FLOATS * 4) as u32;
         list.words.push(INLINE_WRITE | (11 + data.len() as u32) << 16);
@@ -721,7 +747,7 @@ pub fn self_test(pen: &mut Pen, list: &mut List) -> Outcome<()> {
     list.target(&tilted);
     list.wipe([0.0, 0.0, 0.0, 1.0]);
     let mut q = Quad::new(scene);
-    q.view = Some(View { rect: scene, scale: 0.5, lean: 0.4 });
+    q.warp = Warp::View(View { rect: scene, scale: 0.5, lean: 0.4 });
     pen.draw(list, Look::Window, size, &[q]);
     list.run()?;
     list.clear();

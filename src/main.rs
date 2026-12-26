@@ -38,6 +38,7 @@ mod appstore;
 mod ext4;
 mod fat;
 mod wallpaper;
+mod wobble;
 mod jobs;
 mod taskman;
 mod settings;
