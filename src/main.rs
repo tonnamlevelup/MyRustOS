@@ -333,8 +333,6 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
                     if mouse_ok {
                         pointer.show();
                     }
-                    // ส่งตัวที่พิมพ์ออก serial ด้วย ไว้ให้เครื่องมือทดสอบตรวจได้
-                    serial_print!("{}", c);
                 }
             }
             Some(Data::Mouse(byte)) => {
@@ -380,9 +378,6 @@ fn run_desktop(mut screen: Screen) -> ! {
                     desktop.raw_key(keyboard.take_raw(), key);
                     if let Some(key) = key {
                         desktop.key(key);
-                        if let Key::Char(c) = key {
-                            serial_print!("{}", c);
-                        }
                     }
                 }
                 Data::Mouse(byte) => {

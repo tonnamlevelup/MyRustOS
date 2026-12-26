@@ -211,7 +211,7 @@ OS แนว Unix เขียนด้วย Rust ทำเพื่อเร�
 - `src/rtc.rs` — อ่านวันเวลาจาก CMOS RTC (BCD, 12/24 ชม.) วันในสัปดาห์คำนวณเอง
 - `src/strbuf.rs` — `StrBuf<N>` (Clone + Copy) ข้อความความยาวคงที่ ยังใช้ในที่ที่ห้ามแตะ heap (panic handler) และที่วาดจอ (เหลือแค่ new/as_str/push_str/push)
 - `src/spin.rs` — `SpinLock<T>` (AtomicBool + UnsafeCell, guard ปลดล็อกใน Drop) + `try_lock` ไม่ปิด interrupt ตอนล็อก ระหว่างรอเรียก `tasks::relax()` (yield ถ้า interrupt เปิด): กฎคือ interrupt handler ห้ามใช้ SpinLock (ยกเว้น panic ที่ใช้ try_lock) และงานที่ถูก kill/crash ขณะถือกุญแจจะทำให้กุญแจค้าง (จึงหยุดแบบให้งานจบเอง)
-- `src/serial.rs` — `serial_print!`/`serial_println!` ออก COM1 0x3F8 (ยังไม่ล็อก)
+- `src/serial.rs` — `serial_print!`/`serial_println!` ออก COM1 0x3F8 (มีกุญแจกันข้อความปนกัน) | **ห้ามผ่อน**: ห้ามส่งแป้นที่พิมพ์ รหัสผ่าน กุญแจ หรือเนื้อหาไฟล์ออกทางนี้ (เคยส่งทุกตัวที่พิมพ์รวมรหัสผ่านจนถึง 2026-12-26) | ทดสอบว่าแป้นถึง OS ให้ดูจากภาพหน้าจอ
 - `src/vga.rs` — `Writer` เขียนลง VGA text mode ที่ 0xb8000: ขึ้นบรรทัดใหม่ ตัดบรรทัดที่ 80 ตัว เลื่อนจอ Backspace, Tab, เคอร์เซอร์กะพริบ (0x3D4/0x3D5) รองรับ `write!`/`writeln!` ตัวกลางคือ `static WRITER: SpinLock<Writer>` ใช้ผ่าน `print!`/`println!` และ `vga::set_color` `set_top(1)` จองแถว 0 เป็นแถบสถานะ, `LineWriter` เขียนแถวเดียว, `invert` กลับสีช่อง (XOR 0x77)
 - `src/port.rs` — `inb`/`outb`/`outw`/`inw` สำหรับ I/O port
 - `src/ps2.rs` — ชิป PS/2: `poll()` คืน `Data::Keyboard`/`Data::Mouse` ตาม status บิต 5 (หลัง `enable_irqs` อ่านจากคิว ring buffer แบบไม่ใช้ lock ที่ IRQ handler เติม), `init_mouse()` (0xA8, config byte, 0xD4 + 0xF6/0xF4) มี timeout ไม่ค้างถ้าไม่มีเมาส์
@@ -328,7 +328,7 @@ QEMU: `sendkey alt-tab 4000` แล้ว screendump ระหว่างกด
 ## สถานะ
 - ✅ ขั้น 1: บูตได้และแสดงข้อความ (เป็นตัวทดลอง ผ่านทั้งบน QEMU และบนเครื่องผู้ใช้)
 - ✅ ขั้น 2: เขียนข้อความต่อเนื่อง ตัดบรรทัด และเลื่อนจอได้ (`vga::Writer`) และ panic แสดงไฟล์ บรรทัด และข้อความ (ผ่านบน QEMU)
-- ✅ ขั้น 3ก: คีย์บอร์ดแบบ polling พิมพ์แล้วขึ้นจอ (ทดสอบบน QEMU ด้วย `sendkey` ผ่าน monitor, ตัวที่พิมพ์ถูกส่งออก serial ด้วย)
+- ✅ ขั้น 3ก: คีย์บอร์ดแบบ polling พิมพ์แล้วขึ้นจอ (ทดสอบบน QEMU ด้วย `sendkey` ผ่าน monitor)
 - ✅ ขั้น 3ข: เมาส์ PS/2 แบบ polling ตัวชี้ขยับ แถบสถานะแสดงตำแหน่งและปุ่ม (ทดสอบบน QEMU ด้วย `mouse_move`/`mouse_button` ผ่าน monitor)
 - ✅ ขั้น 4: `WRITER` global + `print!`/`println!` + `serial_println!` ผ่าน SpinLock (ทดสอบซ้ำคีย์บอร์ด/เมาส์/เลื่อนจอ และ panic ขณะถือล็อกไม่ค้าง)
 - ✅ G1: โหมดกราฟิก 1024x768 ถ้าไม่ได้กราฟิกถอยกลับโหมดข้อความ (ทดสอบบน QEMU ทั้งสองกรณี) ในโหมดกราฟิก `print!` ไม่ขึ้นจอ (ปิด VGA text ไว้) ออกแค่ serial
