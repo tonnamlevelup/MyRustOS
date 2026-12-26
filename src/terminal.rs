@@ -1208,6 +1208,9 @@ impl Terminal {
         if !(core::mem::take(&mut self.quiet) && (text.ends_with(" exit code 0") || text.ends_with(" exit code 130"))) {
             self.color = color;
             let _ = writeln!(self, "{}", text);
+            if let (Color::Red, Some(left)) = (color, crate::storage::almost_full()) {
+                let _ = writeln!(self, "The disk is almost full ({} left): programs that save files stop. See Settings > Storage", Size(left));
+            }
             self.color = Color::Normal;
         }
         self.prompt();

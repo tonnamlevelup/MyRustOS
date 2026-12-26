@@ -1089,11 +1089,20 @@ impl Settings {
                 c.fill_rect(Rect::new(bar.x, bar.y, w.clamp(2, bar.w), bar.h), ACCENT);
                 let text = format!("{} used of {}  ({}%)", size(d.used), size(d.capacity), d.used * 100 / d.capacity.max(1));
                 c.draw_text(b.x, y + 46, &text, DIM.now());
-                c.draw_text(b.x, y + 66, &match d.encrypted {
+                if crate::storage::almost_full().is_some() {
+                    // มีที่ให้บรรทัดเดียว (ปุ่มอยู่ติดข้างล่าง): เรื่องนี้สำคัญกว่าชนิดของระบบไฟล์
+                    c.draw_text(b.x, y + 66, if crate::storage::spare() > 0 {
+                        "Almost full: apps may stop. The disk has unused room, press the button below."
+                    } else {
+                        "Almost full: apps may stop. Delete files, or make disk.img bigger (grow-disk.ps1)."
+                    }, BAD.now());
+                } else {
+                    c.draw_text(b.x, y + 66, &match d.encrypted {
                     crate::storage::Encrypted::No => String::from("ext4 with a journal: your files survive a power cut"),
                     crate::storage::Encrypted::Yes => String::from("ext4, encrypted (LUKS): nobody can read it without the password"),
                     crate::storage::Encrypted::Working { on, percent } => format!("{} the disk: {}%  (you can keep working)", if on { "Encrypting" } else { "Decrypting" }, percent),
                 }, DIM.now());
+                }
             }
             None if crate::storage::problem().is_some() => {
                 let why = crate::storage::problem().unwrap_or("");

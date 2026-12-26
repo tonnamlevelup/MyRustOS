@@ -1,6 +1,6 @@
 # grow-disk.ps1 - make disk.img bigger, so big programs from the App Store (Python, curl) fit
 #   .\grow-disk.ps1              makes it 128 MB (your files stay; the old one is kept as disk-old.img)
-#   .\grow-disk.ps1 -SizeMB 8192   (8 GB)
+#   .\grow-disk.ps1 -SizeMB 16384   (16 GB: enough for Debian, Brave and Discord together)
 # Close My Rust OS (QEMU) first.
 #
 # How a disk of an older version (before ext4) looks: sector 0 = header, then two halves A and B. Each save goes to the half
@@ -27,6 +27,8 @@ try {
     # ext4 or encrypted (LUKS): only the file gets longer; the OS itself starts to use the new room when you say so
     if (($super[0x38] -eq 0x53 -and $super[0x39] -eq 0xEF) -or [Text.Encoding]::ASCII.GetString($head, 0, 4) -eq "LUKS") {
         $in.Close()
+        # sparse: the new room takes no space on your PC until the OS fills it
+        fsutil sparse setflag $old | Out-Null
         $out = [IO.File]::Open($old, "Open", "ReadWrite", "None")
         try { $out.SetLength([long]$SizeMB * 1MB) } finally { $out.Close() }
         Write-Host "disk.img is now $SizeMB MB. Start the OS and press 'Use ... more' in Settings > Storage (or type: sudo growdisk)."

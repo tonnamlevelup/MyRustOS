@@ -634,6 +634,7 @@ pub struct Desktop {
     anim: Option<Anim>,
     wobbles: Vec<Wobble>, // หน้าต่างที่กำลังแกว่งจากการลาก
     meter: Meter,
+    disk_warned: usize,       // เตือนว่าดิสก์ใกล้เต็มไปแล้วตอนเหลือเท่านี้
     dock: crate::dock::Dock,  // รายชื่อที่ผู้ใช้คนนี้ปักไว้
     pinned: Vec<AppKind>,     // รายชื่อเดียวกัน เฉพาะตัวที่ติดตั้งอยู่จริง (หาไว้ก่อน ตอนวาดไม่ต้องล็อกตารางไหน)
     dock_goal: DockPlaces,    // ที่ของทุกอย่างใน Dock เมื่อหยุดเลื่อนแล้ว
@@ -732,6 +733,7 @@ impl Desktop {
             anim: None,
             wobbles: Vec::new(),
             meter: Meter::new(),
+            disk_warned: usize::MAX,
             dock: crate::dock::Dock::new(),
             pinned: Vec::new(),
             dock_goal: DockPlaces { left: 0, right: 0, icons: Vec::new(), ends: (0, 0) },
@@ -858,6 +860,7 @@ impl Desktop {
         crate::autolock::load();
         audio::load_settings();
         crate::display::load();
+        self.disk_warned = usize::MAX;
         self.dock = crate::dock::Dock::load();
         self.dock_goal = DockPlaces::default();
         self.sync_icons();
@@ -1656,7 +1659,11 @@ impl Desktop {
                     crate::process::forget(pid, false);
                     if let crate::tasks::Outcome::Ended { exit: crate::tasks::Exit::Crashed, note, .. } = outcome {
                         serial_println!("{} crashed: {}", kind.name(), note.as_str());
-                        self.show_toast(alloc::format!("{} stopped working (the rest is fine)", kind.name()));
+                        let text = match crate::storage::almost_full() {
+                            Some(left) => alloc::format!("{} stopped: the disk is almost full ({} left)", kind.name(), files::size_text(left)),
+                            None => alloc::format!("{} stopped working (the rest is fine)", kind.name()),
+                        };
+                        self.show_long_toast(text);
                     }
                 }
             }
@@ -2499,6 +2506,29 @@ impl Desktop {
         let dir = has("Downloads").or_else(|| has("Pictures")).unwrap_or_else(|| self.home.clone());
         self.open_files(&dir);
         self.show_toast(String::from("Right-click a picture, then Set as wallpaper"));
+    }
+
+    // เรื่องที่ผู้ใช้ต้องได้อ่าน: อยู่นานกว่าปกติ
+    fn show_long_toast(&mut self, text: String) {
+        self.show_toast(text);
+        self.toast = self.toast.take().map(|(text, until)| (text, until + 600));
+    }
+
+    // ดิสก์ใกล้เต็ม: เตือนครั้งหนึ่งหลังล็อกอิน แล้วเตือนอีกเมื่อเหลือน้อยลงครึ่งหนึ่ง
+    fn watch_disk(&mut self) {
+        let Some(left) = crate::storage::almost_full() else {
+            self.disk_warned = usize::MAX;
+            return;
+        };
+        if self.login.is_some() || self.toast.is_some() || left > self.disk_warned / 2 {
+            return;
+        }
+        self.disk_warned = left;
+        let text = match crate::storage::spare() {
+            0 => alloc::format!("The disk is almost full: {} left. See Settings > Storage", files::size_text(left)),
+            more => alloc::format!("The disk is almost full, but it can use {} more: Settings > Storage", files::size_text(more as usize)),
+        };
+        self.show_long_toast(text);
     }
 
     fn show_toast(&mut self, text: String) {
@@ -4261,6 +4291,9 @@ impl Desktop {
         static CLOCK_CHECKED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
         let second = ticks / crate::pic::TIMER_HZ;
         let due = CLOCK_CHECKED.swap(second, core::sync::atomic::Ordering::Relaxed) != second;
+        if due {
+            self.watch_disk();
+        }
         let now = if due { rtc::now() } else { self.clock.unwrap_or_else(rtc::now) };
         let shown = self.clock.map(|c| (c.minute, c.hour, c.day));
         if shown != Some((now.minute, now.hour, now.day)) {

@@ -170,6 +170,14 @@ static READER: SpinLock<Option<(Part, usize)>> = SpinLock::new(None);
 static INFO: SpinLock<Option<Info>> = SpinLock::new(None);
 static FREE: AtomicU64 = AtomicU64::new(u64::MAX); // ไบต์ว่าง (MAX = ไม่มีดิสก์)
 static READY: AtomicBool = AtomicBool::new(false); // บันทึกลงดิสก์ได้
+
+// ดิสก์เกือบเต็ม: คืนที่เหลือ (ไบต์) เมื่อต่ำกว่า 5% ของดิสก์ (ไม่เกิน 200 MB)
+// โปรแกรมใหญ่ ๆ (เบราว์เซอร์ Discord) เขียนไฟล์ตลอดเวลา เขียนไม่ได้ = มันปิดตัวเองทันทีโดยไม่บอกเหตุผล เราจึงต้องบอกแทน
+pub fn almost_full() -> Option<usize> {
+    let free = FREE.load(Ordering::Relaxed);
+    let whole = INFO.lock().as_ref()?.capacity as u64;
+    (free < (whole / 20).min(200 << 20)).then_some(free as usize)
+}
 static CLOSED: AtomicBool = AtomicBool::new(true); // บนดิสก์จดว่าปิดเรียบร้อยแล้ว
 static PROBLEM: SpinLock<Option<&'static str>> = SpinLock::new(None);
 
