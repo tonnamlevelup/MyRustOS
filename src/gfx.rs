@@ -407,6 +407,27 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    // ผสมสีลงแถว y ตั้งแต่ x0 ถึงก่อน x1 (alpha 0-256) สีของแต่ละจุดถามจาก color (ภาพที่ถูกบิด: anim.rs)
+    pub fn blend_run(&mut self, y: i32, x0: i32, x1: i32, alpha: u32, color: impl Fn(i32) -> u32) {
+        let r = Rect::new(x0, y, x1 - x0, 1).intersect(self.clip);
+        if r.is_empty() || alpha == 0 {
+            return;
+        }
+        let alpha = alpha.min(256);
+        let (start, mut x) = (self.at(r.x, y), r.x);
+        let mut part = [0u32; 64];
+        for line in self.pixels[start..start + r.w as usize].chunks_mut(64) {
+            for p in &mut part[..line.len()] {
+                *p = color(x);
+                x += 1;
+            }
+            let done = if self.fast { mix_row(line, &part, alpha as i16) } else { 0 };
+            for (d, s) in line.iter_mut().zip(&part).skip(done) {
+                *d = mix(*d, *s, alpha);
+            }
+        }
+    }
+
     // ก๊อปภาพขนาด w x h (แถวละ w พิกเซล 0x00RRGGBB) มาวางที่ (x, y) แบบ 1:1 เฉพาะส่วนที่อยู่ทั้งใน clip และ limit
     // (หน้าต่างของโปรแกรมผู้ใช้: ภาพอาจใหญ่กว่ากรอบหน้าต่างชั่วครู่ ห้ามล้นออกไปทับหน้าต่างอื่น)
     pub fn blit(&mut self, x: i32, y: i32, w: i32, h: i32, pixels: &[u32], limit: Rect) {

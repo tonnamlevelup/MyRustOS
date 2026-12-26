@@ -14,8 +14,9 @@
 //
 // ใช้ได้เมื่อการ์ดมีโหมด 3D และผ่าน virgl::self_test เท่านั้น ไม่งั้น desktop ใช้ทางเดิม (framebuffer.rs)
 
+use crate::anim::Place;
 use crate::framebuffer::Screen;
-use crate::gfx::{Canvas, PixelFormat, Rect, Rgb};
+use crate::gfx::{Canvas, PixelFormat, Rect, Rgb, ROUND};
 use crate::h264::Picture;
 use crate::spin::SpinLock;
 use crate::virgl::{self, List, Look, Pen, Quad, Texture};
@@ -141,7 +142,9 @@ pub enum Item {
     Video { id: u64, rect: Rect, window: Rect, radius: i32 },
     // ส่วนหนึ่งของหน้าต่างที่ต้องอยู่เหนือวิดีโอ (แถบควบคุม)
     Patch { id: u64, window: Rect, rect: Rect, radius: i32 },
-    Shot { rect: Rect, radius: i32, alpha: f32 },
+    // ภาพนิ่งของหน้าต่างที่กำลังเปิด/ปิด/ย่อ และเงาของมัน
+    Shot { place: Place, alpha: f32 },
+    ShotShadow { place: Place, alpha: f32 },
     Flat { rect: Rect, radius: i32, color: Rgb, alpha: f32 },
 }
 
@@ -541,12 +544,29 @@ impl Composer {
                 list.sources(&[y, u, v]);
                 pen.draw(list, Look::Video, size, &[q]);
             }
-            Item::Shot { rect, radius, alpha } => {
+            Item::Shot { place, alpha } => {
                 let Some(layer) = &self.shot else { return };
-                let mut q = Quad::new(rect);
-                (q.radius, q.alpha) = (radius as f32, alpha);
                 list.sources(&[&layer.texture]);
+                let (rect, view) = match place {
+                    Place::Funnel(f) => return pen.draw(list, Look::Funnel, size, &[Quad::funnel(&f, alpha)]),
+                    Place::Tilted(view) => (view.rect, Some(view)),
+                    Place::Flat(rect) => (rect, None),
+                };
+                let mut q = Quad::new(rect);
+                (q.radius, q.alpha, q.view) = (ROUND as f32, alpha, view);
                 pen.draw(list, Look::Window, size, &[q]);
+            }
+            Item::ShotShadow { place, alpha } => {
+                let (rect, view) = match place {
+                    Place::Tilted(view) => (view.rect, Some(view)),
+                    _ => (place.bounds(), None),
+                };
+                let (blur, down) = (34, 14); // เท่ากับเงาของหน้าต่างที่ใช้อยู่
+                let r = blur + down;
+                let mut q = Quad::new(Rect::new(rect.x - r, rect.y - r, rect.w + 2 * r, rect.h + 2 * r));
+                (q.shape, q.radius, q.alpha, q.view) = (rect, ROUND as f32, 0.46 * alpha, view);
+                q.extra = [blur as f32, down as f32, 0.0, 0.0];
+                pen.draw(list, Look::Shadow, size, &[q]);
             }
             Item::Flat { rect, radius, color, alpha } => {
                 let mut q = Quad::new(rect);

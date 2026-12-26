@@ -173,6 +173,7 @@ struct Surface {
     events: VecDeque<Event>,
     fixed: bool, // ผู้ใช้ปรับขนาดไม่ได้ (เช่นเครื่องคิดเลข)
     shown: bool, // desktop เปิดหน้าต่างให้แล้ว
+    unframed: bool, // และปิดกรอบไปแล้ว (รอโปรแกรมจบตาม)
     menus: Arc<Vec<Menu>>,
     menus_changed: bool,
     style: Style,
@@ -215,6 +216,7 @@ pub fn create(pid: u32, w: i32, h: i32, title: &str, fixed: bool) -> i64 {
         events: VecDeque::new(),
         fixed,
         shown: false,
+        unframed: false,
         menus: Arc::new(Vec::new()),
         menus_changed: false,
         style: Style::Framed,
@@ -263,6 +265,7 @@ pub fn create_linux(new: Linux) -> Option<u32> {
         events: VecDeque::new(),
         fixed: fixed(new.limits),
         shown: false,
+        unframed: false,
         menus: Arc::new(Vec::new()),
         menus_changed: false,
         style: new.style,
@@ -416,7 +419,7 @@ pub fn take_events(id: u32) -> Vec<Event> {
 }
 
 pub fn remove(id: u32) {
-    SURFACES.lock().retain(|s| s.id != id);
+    take_away(|s| s.id == id);
 }
 
 // ก๊อปส่วน (x, y, w, h) จากภาพทั้งหน้าต่างของโปรแกรม (กว้าง surface.w ต่อแถว) มาเก็บ
@@ -498,13 +501,32 @@ pub fn menus(id: u32) -> Arc<Vec<Menu>> {
 }
 
 pub fn close(pid: u32, id: u32) -> i64 {
-    SURFACES.lock().retain(|s| !(s.id == id && s.pid == pid));
+    take_away(|s| s.id == id && s.pid == pid);
     0
 }
 
 // โปรแกรมจบ: หน้าต่างทั้งหมดของมันหายไป (desktop เห็นใน tick ถัดไปแล้วปิดกรอบ)
 pub fn forget(pid: u32) {
-    SURFACES.lock().retain(|s| s.pid != pid);
+    take_away(|s| s.pid == pid);
+}
+
+// ภาพสุดท้ายของหน้าต่างที่โปรแกรมเพิ่งปิดไปเอง: กรอบบน desktop ยังอยู่อีกครู่ และต้องใช้ภาพนี้ทำแอนิเมชันตอนปิด
+// (ไม่งั้นเห็นเป็นหน้าต่างขาว) UserWin ลบทิ้งตอนที่กรอบหายไป
+static LAST: SpinLock<Vec<LastPicture>> = SpinLock::new(Vec::new());
+
+struct LastPicture {
+    id: u32,
+    size: (i32, i32),
+    pixels: Arc<Vec<u32>>,
+    see_through: bool,
+}
+
+fn take_away(which: impl Fn(&Surface) -> bool) {
+    let mut surfaces = SURFACES.lock();
+    let framed = surfaces.iter().filter(|s| which(s) && s.shown && !s.unframed);
+    let last: Vec<LastPicture> = framed.map(|s| LastPicture { id: s.id, size: (s.w, s.h), pixels: s.pixels.clone(), see_through: s.see_through }).collect();
+    LAST.lock().extend(last);
+    surfaces.retain(|s| !which(s));
 }
 
 // ---------- ฝั่ง desktop ----------
@@ -607,6 +629,7 @@ fn add_event(s: &mut Surface, event: Event) {
 // layer = วาดลงภาพของชั้นนี้เอง การ์ดผสมให้ทีหลัง (ภาพโปร่งแสงต้องคงความทึบไว้)
 pub fn draw(id: u32, c: &mut crate::gfx::Canvas, x: i32, y: i32, limit: Rect, layer: bool) {
     let found = SURFACES.lock().iter().find(|s| s.id == id).map(|s| (s.w, s.h, s.pixels.clone(), s.see_through));
+    let found = found.or_else(|| LAST.lock().iter().find(|l| l.id == id).map(|l| (l.size.0, l.size.1, l.pixels.clone(), l.see_through)));
     match found {
         Some((w, h, pixels, true)) if !layer => c.blend(x, y, w, h, &pixels, limit),
         Some((w, h, pixels, _)) => {
@@ -706,5 +729,7 @@ impl Drop for UserWin {
     // ผู้ใช้กด ✕: บอกโปรแกรมให้ปิดตัวเอง (หน้าต่างหายจากจอทันที โปรแกรมจบเองตามมา)
     fn drop(&mut self) {
         push(self.id, Event { kind: CLOSE, x: 1, ..Event::default() }); // x = 1: หน้าต่างไม่อยู่แล้ว (0 = แค่ขอให้ปิด)
+        with(self.id, |s| s.unframed = true);
+        LAST.lock().retain(|l| l.id != self.id);
     }
 }

@@ -24,7 +24,7 @@ use crate::editor::{self, Editor};
 use crate::framebuffer::Screen;
 use crate::files::{self, Files};
 use crate::fs::FS;
-use crate::anim::{Anim, Meter};
+use crate::anim::{Anim, Meter, Motion};
 use crate::gfx::{text_width, Canvas, PixelFormat, Rect, Rgb, ARROW, ARROW_HEIGHT, ARROW_WIDTH};
 use crate::theme::Tone;
 use crate::keyboard::Key;
@@ -793,6 +793,7 @@ impl Desktop {
         self.wallpaper = wallpaper::load();
         crate::letters::load();
         crate::theme_choice::load();
+        crate::anim::load();
         crate::autolock::load();
         audio::load_settings();
         crate::display::load();
@@ -1362,6 +1363,7 @@ impl Desktop {
         match action {
             Some(settings::Action::Wallpaper(i)) => self.set_wallpaper(i),
             Some(settings::Action::LookChanged) => self.mark_all(),
+            Some(settings::Action::Motion(closing)) => self.show_motion(closing),
             Some(settings::Action::LanguageChanged) => self.mark_sheet(self.target_rect(Target::Language)),
             None => {}
         }
@@ -1811,9 +1813,7 @@ impl Desktop {
         self.desktop_focus = false;
         self.mark_sheet(shadowed(self.start_rect()));
         self.mark_windows();
-        if let Some(picture) = self.picture_of(slot) {
-            self.start_anim(Some(slot), picture, (crate::anim::smaller(rect), 0), (rect, 256), 14);
-        }
+        self.appear(slot, crate::anim::chosen(false));
     }
 
     fn add_window(&mut self, window: Window) -> usize {
@@ -1856,29 +1856,68 @@ impl Desktop {
         Some((pixels, (w, h)))
     }
 
-    fn start_anim(&mut self, slot: Option<usize>, picture: (Vec<u32>, (usize, usize)), from: (Rect, u32), to: (Rect, u32), length: u64) {
-        self.anim = Some(Anim::new(slot, picture.0, picture.1, from, to, length));
+    fn start_anim(&mut self, anim: Option<Anim>) {
+        self.anim = anim;
         self.shot_sent = false;
         self.mark_windows();
+    }
+
+    // หน้าต่างที่เพิ่งเปิดหรือคืนจากแถบ: ขึ้นมาตามแบบที่ผู้ใช้เลือก
+    fn appear(&mut self, slot: usize, motion: Motion) {
+        if motion == Motion::Off {
+            return;
+        }
+        if let (Some(picture), Some(Some(win))) = (self.picture_of(slot), self.windows.get(slot)) {
+            let (rect, spot) = (win.rect, self.dock_spot(win.kind));
+            self.start_anim(Anim::window(Some(slot), picture, motion, rect, spot, false));
+        }
+    }
+
+    // หน้าต่างที่กำลังจะปิดหรือย่อ: ถ่ายภาพแล้วให้ภาพหายไปแทน (เรียกก่อนเอาหน้าต่างออก ไอคอนใน Dock อาจหายไปด้วย)
+    fn vanish(&mut self, slot: usize, motion: Motion) -> Option<Anim> {
+        if motion == Motion::Off {
+            return None;
+        }
+        let picture = self.picture_of(slot)?;
+        let win = self.windows[slot].as_ref()?;
+        Anim::window(None, picture, motion, win.rect, self.dock_spot(win.kind), true)
+    }
+
+    // ผู้ใช้เพิ่งเลือกแบบใหม่ใน Settings: เล่นให้ดูกับหน้าต่าง Settings เอง
+    fn show_motion(&mut self, closing: bool) {
+        self.end_anim();
+        let motion = crate::anim::chosen(closing);
+        let Some(slot) = self.top_of_order() else { return };
+        if closing {
+            let mut anim = self.vanish(slot, motion);
+            if let Some(a) = &mut anim {
+                a.slot = Some(slot); // จบแล้วหน้าต่างจริงกลับมา
+                self.start_anim(anim);
+            }
+        } else {
+            self.appear(slot, motion);
+        }
     }
 
     // จบทันที: แสดงของจริง
     fn end_anim(&mut self) {
         if let Some(anim) = self.anim.take() {
-            self.mark_moved(shadow_area(anim.rect));
+            self.mark_moved(shadow_area(anim.area()));
             if let Some(Some(win)) = anim.slot.and_then(|s| self.windows.get(s)) {
                 self.mark_moved(win.area());
             }
         }
     }
 
-    fn step_anim(&mut self, now: u64) {
+    fn step_anim(&mut self) {
         let Some(anim) = &mut self.anim else { return };
-        let old = (anim.rect, anim.alpha);
-        if !anim.step(now) {
+        // ความเบลอ = วางภาพซ้อนกันหลายใบ: การ์ดจอทำได้สบาย CPU ทำได้ตามจำนวนคอร์และขนาดของหน้าต่าง
+        let most = if self.layered { 14 } else { (500_000 * crate::tasks::cores().min(4) / (anim.size.0 * anim.size.1).max(1)).min(5) };
+        let old = anim.area();
+        if !anim.step(most) {
             self.end_anim();
-        } else if old != (anim.rect, anim.alpha) {
-            let area = shadow_area(old.0).union(shadow_area(anim.rect));
+        } else {
+            let area = shadow_area(old).union(shadow_area(anim.area()));
             self.mark_moved(area);
         }
     }
@@ -1886,7 +1925,8 @@ impl Desktop {
     // ที่ที่หน้าต่างย่อลงไป: ไอคอนของแอปบนแถบล่าง
     fn dock_spot(&self, kind: AppKind) -> Rect {
         let r = self.target_rect(Target::Dock(kind));
-        if r.is_empty() { Rect::new(self.width / 2 - 24, self.dock_rect().y, 48, DOCK_H) } else { r }
+        // กรอบของไอคอนยาวลงไปถึงขอบจอ ตัวไอคอนเองเป็นสี่เหลี่ยมจัตุรัส
+        if r.is_empty() { Rect::new(self.width / 2 - 24, self.dock_rect().y, 48, DOCK_H) } else { Rect::new(r.x, r.y, r.w, r.w.min(r.h)) }
     }
 
     fn close(&mut self, slot: usize) {
@@ -1899,10 +1939,8 @@ impl Desktop {
             return;
         }
         self.end_anim();
-        if let (Some(picture), Some(Some(win))) = (self.picture_of(slot), self.windows.get(slot)) {
-            let rect = win.rect;
-            self.start_anim(None, picture, (rect, 256), (crate::anim::smaller(rect), 0), 10);
-        }
+        let anim = self.vanish(slot, crate::anim::chosen(true));
+        self.start_anim(anim);
         if let Some(i) = self.order.iter().position(|&s| s == slot) {
             self.order.remove(i); // เอาออกจากลำดับ ตัวที่อยู่เหนือเลื่อนลงมาเอง
         }
@@ -1939,9 +1977,15 @@ impl Desktop {
         }
         if was_minimized {
             self.end_anim();
-            if let (Some(picture), Some(Some(win))) = (self.picture_of(slot), self.windows.get(slot)) {
-                let (rect, kind) = (win.rect, win.kind);
-                self.start_anim(Some(slot), picture, (self.dock_spot(kind), 0), (rect, 256), 18);
+            match crate::anim::chosen(true) {
+                Motion::Off => {}
+                Motion::Genie => self.appear(slot, Motion::Genie), // ไหลกลับออกมาทางเดิม
+                _ => {
+                    if let (Some(picture), Some(Some(win))) = (self.picture_of(slot), self.windows.get(slot)) {
+                        let (rect, spot) = (win.rect, self.dock_spot(win.kind));
+                        self.start_anim(Some(Anim::straight(Some(slot), picture, (spot, 0), (rect, 256), 180)));
+                    }
+                }
             }
         }
     }
@@ -1954,7 +1998,16 @@ impl Desktop {
     fn minimize(&mut self, slot: usize) {
         self.dismiss_popups(None);
         self.end_anim();
-        let picture = self.picture_of(slot);
+        // ย่อ = ลงไปอยู่ในไอคอนเสมอ (แบบ Genie ไหลลงไป แบบอื่นย่อลงไปตรง ๆ)
+        let motion = crate::anim::chosen(true);
+        let anim = match motion {
+            Motion::Off => None,
+            Motion::Genie => self.vanish(slot, motion),
+            _ => match (self.picture_of(slot), &self.windows[slot]) {
+                (Some(picture), Some(win)) => Some(Anim::straight(None, picture, (win.rect, 256), (self.dock_spot(win.kind), 0), 200)),
+                _ => None,
+            },
+        };
         for other in self.family(slot) {
             if other != slot && self.belongs(other, slot) {
                 if let Some(win) = &mut self.windows[other] {
@@ -1964,11 +2017,7 @@ impl Desktop {
         }
         if let Some(win) = &mut self.windows[slot] {
             win.minimized = true;
-            let (rect, kind) = (win.rect, win.kind);
-            if let Some(picture) = picture {
-                let spot = self.dock_spot(kind);
-                self.start_anim(None, picture, (rect, 256), (spot, 0), 20);
-            }
+            self.start_anim(anim);
         }
         if let Some(i) = self.order.iter().position(|&s| s == slot) {
             self.order.remove(i);
@@ -2015,9 +2064,10 @@ impl Desktop {
         win.set_rect(rect);
         win.stale = Rect::new(0, 0, rect.w, rect.h);
         self.mark_windows();
-        if visible && old != rect {
+        let still = crate::anim::chosen(false) == Motion::Off && crate::anim::chosen(true) == Motion::Off;
+        if visible && old != rect && !still {
             if let Some(picture) = if program { before } else { self.picture_of(slot) } {
-                self.start_anim(Some(slot), picture, (old, 256), (rect, 256), 16);
+                self.start_anim(Some(Anim::straight(Some(slot), picture, (old, 256), (rect, 256), 160)));
             }
         }
     }
@@ -3480,7 +3530,7 @@ impl Desktop {
     // ---------- แอปที่ขยับเองตามเวลา ----------
 
     pub fn animate(&mut self, now: u64) {
-        self.step_anim(now);
+        self.step_anim();
         let ticks = now.saturating_sub(self.dock_time).min(4) as i32;
         self.dock_time = now;
         if ticks > 0 {
@@ -3881,9 +3931,8 @@ impl Desktop {
                 if !core::mem::replace(&mut self.shot_sent, true) {
                     composer.set_shot(&a.picture, a.size);
                 }
-                let alpha = a.alpha as f32 / 256.0;
-                items.push(Item::Shadow { rect: a.rect, radius: crate::gfx::ROUND, blur: 34, down: 14, alpha: 0.46 * alpha });
-                items.push(Item::Shot { rect: a.rect, radius: crate::gfx::ROUND, alpha });
+                items.push(Item::ShotShadow { place: a.shadow.0, alpha: a.shadow.1 });
+                items.extend(a.copies.iter().map(|&(place, alpha)| Item::Shot { place, alpha }));
             }
             None => composer.drop_shot(),
         }
@@ -4090,11 +4139,9 @@ impl Desktop {
                 }
             }
         }
-        if let Some(a) = self.anim.as_ref().filter(|a| !shadow_area(a.rect).intersect(area).is_empty()) {
-            draw_shadow(c, a.rect, a.alpha);
-            let under = c.grab_corners(a.rect);
-            c.blend_image(a.rect, a.size.0, a.size.1, &a.picture, a.alpha);
-            c.round_corners(a.rect, &under);
+        if let Some(a) = self.anim.as_ref().filter(|a| !shadow_area(a.area()).intersect(area).is_empty()) {
+            draw_shadow(c, a.shadow.0.bounds(), (a.shadow.1 * 256.0) as u32);
+            a.draw(c);
         }
         // กรอบตัวอย่างตอนลากไปชนขอบจอ (ปล่อยแล้วหน้าต่างจะไปอยู่ตรงนี้)
         if let Some(p) = self.snap {

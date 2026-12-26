@@ -14,7 +14,7 @@
 // ที่มาของเลข: สเปก VIRTIO 1.2 และไฟล์ virgl_protocol.h ของ virglrenderer (MIT) ใช้เป็นข้อมูลอ้างอิง ไม่ได้ก๊อปโค้ด
 // shader เขียนเองในภาษา TGSI (ภาษากลางของ Mesa ที่ virgl รับ)
 
-use crate::anim::{cycles, micros};
+use crate::anim::{cycles, micros, Funnel, Place, View};
 use crate::gfx::Rect;
 use crate::virtio_gpu::{self, CONTEXT};
 use alloc::format;
@@ -145,7 +145,7 @@ impl List {
     }
 
     fn shader(&mut self, handle: u32, stage: u32, text: &str) {
-        let mut words = alloc::vec![handle, stage, text.len() as u32 + 1, 400, 0];
+        let mut words = alloc::vec![handle, stage, text.len() as u32 + 1, 1000, 0];
         let mut bytes = Vec::from(text.as_bytes());
         bytes.resize((text.len() + 4) & !3, 0); // ปิดท้ายด้วย 0 และยาวหาร 4 ลงตัว
         words.extend(bytes.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])));
@@ -288,13 +288,14 @@ DCL OUT[3], GENERIC[2]
   4: END
 ";
 
+// PERSPECTIVE = เฉลี่ยโดยคิดความลึก: แผ่นที่เอียงแบบสามมิติภาพจึงไม่บิดเบี้ยว (แผ่นแบน ลึกเท่ากันหมด ผลเหมือน LINEAR)
 // ข้อมูลที่จุดภาพได้รับ: IN[0] = (ตำแหน่งในต้นฉบับ u v, ระยะจากกลางกรอบ x y เป็นจุดจอ)
 //                      IN[1] = (ครึ่งกว้าง, ครึ่งสูง, รัศมีมุม, ความทึบ)   IN[2] = แล้วแต่ shader
 const HEAD: &str = "FRAG
 PROPERTY FS_COLOR0_WRITES_ALL_CBUFS 1
-DCL IN[0], GENERIC[0], LINEAR
-DCL IN[1], GENERIC[1], LINEAR
-DCL IN[2], GENERIC[2], LINEAR
+DCL IN[0], GENERIC[0], PERSPECTIVE
+DCL IN[1], GENERIC[1], PERSPECTIVE
+DCL IN[2], GENERIC[2], PERSPECTIVE
 DCL OUT[0], COLOR
 DCL SAMP[0]
 DCL SAMP[1]
@@ -307,6 +308,7 @@ IMM[0] FLT32 { 0.5, 0.0, 1.0, 2.0 }
 IMM[1] FLT32 { 0.2126, 0.7152, 0.0722, 3.0 }
 IMM[2] FLT32 { 0.0627451, 0.5019608, 1.1643836, 0.125 }
 IMM[3] FLT32 { 1.45, -0.45, 4.0, 0.0833333 }
+IMM[4] FLT32 { 10.0, 0.25, 0.375, 0.0 }
 ";
 
 // TEMP[1].x = ระยะจากขอบของสี่เหลี่ยมมุมโค้ง (ลบ = ข้างใน): q = |p| - ครึ่ง + r,  d = |max(q, 0)| + min(max(q.x, q.y), 0) - r
@@ -444,6 +446,53 @@ MAD TEMP[4].z, TEMP[1].xxxx, IN[2].wwww, TEMP[0].xxxx
 MOV_SAT TEMP[4].xyz, TEMP[4].xyzz
 ", DISTANCE, DISTANCE_REST, COVER, FINISH];
 
+// หน้าต่างที่ถูกดูดลงไอคอน (anim::Funnel): แต่ละแถวของจอคิดเองว่าเนื้อเริ่มที่ไหน กว้างเท่าไร
+// IN[0] = (x ของจอ, แถวของต้นฉบับ 0-1, -, ห่างจากจุดที่โค้งเริ่มกี่แถว)
+// IN[1] = (-, ความสูงของเนื้อ, 1 / ความยาวของโค้ง, ความทึบ)   IN[2] = (ซ้าย, กว้าง, ที่ก้นซ้ายเปลี่ยนไป, กว้างเปลี่ยนไป)
+const FUNNEL: &[&str] = &["MUL_SAT TEMP[0].x, IN[0].wwww, IN[1].zzzz
+ADD TEMP[0].y, IMM[1].wwww, -TEMP[0].xxxx
+ADD TEMP[0].y, TEMP[0].yyyy, -TEMP[0].xxxx
+MUL TEMP[0].x, TEMP[0].xxxx, TEMP[0].xxxx
+MUL TEMP[0].x, TEMP[0].xxxx, TEMP[0].yyyy
+MAD TEMP[0].z, TEMP[0].xxxx, IN[2].zzzz, IN[2].xxxx
+MAD TEMP[0].w, TEMP[0].xxxx, IN[2].wwww, IN[2].yyyy
+ADD TEMP[6].x, IN[0].xxxx, -TEMP[0].zzzz
+ADD TEMP[6].y, TEMP[0].wwww, -TEMP[6].xxxx
+MIN TEMP[6].y, TEMP[6].yyyy, TEMP[6].xxxx
+RCP TEMP[6].z, TEMP[0].wwww
+MUL TEMP[5].x, TEMP[6].xxxx, TEMP[6].zzzz
+MOV TEMP[5].y, IN[0].yyyy
+ADD TEMP[0].xy, TEMP[5].xyyy, -IMM[0].xxxx
+MUL TEMP[0].x, TEMP[0].xxxx, IN[2].yyyy
+MUL TEMP[0].y, TEMP[0].yyyy, IN[1].yyyy
+MUL TEMP[7].x, IN[2].yyyy, IMM[0].xxxx
+MUL TEMP[7].y, IN[1].yyyy, IMM[0].xxxx
+ADD TEMP[0].xy, |TEMP[0].xyyy|, -TEMP[7].xyyy
+ADD TEMP[0].xy, TEMP[0].xyyy, IMM[4].xxxx
+MAX TEMP[0].xy, TEMP[0].xyyy, IMM[0].yyyy
+DP2 TEMP[2].x, TEMP[0].xyyy, TEMP[0].xyyy
+SQRT TEMP[2].x, TEMP[2].xxxx
+ADD TEMP[2].x, IMM[4].xxxx, -TEMP[2].xxxx
+MIN TEMP[6].y, TEMP[6].yyyy, TEMP[2].xxxx
+ADD_SAT TEMP[1].x, TEMP[6].yyyy, IMM[0].xxxx
+MUL TEMP[1].x, TEMP[1].xxxx, IN[1].wwww
+",
+// คอขวดย่อภาพลงหลายสิบเท่า: อ่านสี่จุดในหนึ่งจุดจอแล้วเฉลี่ย ไม่งั้นระยิบระยับ
+"MAD TEMP[5].x, TEMP[6].zzzz, -IMM[4].zzzz, TEMP[5].xxxx
+MUL TEMP[6].z, TEMP[6].zzzz, IMM[4].yyyy
+TEX TEMP[4], TEMP[5].xyyy, SAMP[0], 2D
+ADD TEMP[5].x, TEMP[5].xxxx, TEMP[6].zzzz
+TEX TEMP[3], TEMP[5].xyyy, SAMP[0], 2D
+ADD TEMP[4].xyz, TEMP[4].xyzz, TEMP[3].xyzz
+ADD TEMP[5].x, TEMP[5].xxxx, TEMP[6].zzzz
+TEX TEMP[3], TEMP[5].xyyy, SAMP[0], 2D
+ADD TEMP[4].xyz, TEMP[4].xyzz, TEMP[3].xyzz
+ADD TEMP[5].x, TEMP[5].xxxx, TEMP[6].zzzz
+TEX TEMP[3], TEMP[5].xyyy, SAMP[0], 2D
+ADD TEMP[4].xyz, TEMP[4].xyzz, TEMP[3].xyzz
+MUL TEMP[4].xyz, TEMP[4].xyzz, IMM[4].yyyy
+", FINISH];
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Look {
     Window,
@@ -454,9 +503,10 @@ pub enum Look {
     Smaller,
     Bigger,
     Video,
+    Funnel,
 }
 
-const LOOKS: [(Look, &[&str]); 8] = [
+const LOOKS: [(Look, &[&str]); 9] = [
     (Look::Window, WINDOW),
     (Look::Sheet, SHEET),
     (Look::Flat, FLAT),
@@ -465,6 +515,7 @@ const LOOKS: [(Look, &[&str]); 8] = [
     (Look::Smaller, SMALLER),
     (Look::Bigger, BIGGER),
     (Look::Video, VIDEO),
+    (Look::Funnel, FUNNEL),
 ];
 
 // ---------- ปากกา: วาดสี่เหลี่ยมด้วย shader ----------
@@ -478,11 +529,28 @@ pub struct Quad {
     pub radius: f32,
     pub alpha: f32,
     pub extra: [f32; 4],
+    pub view: Option<View>, // มองเอียงแบบสามมิติ (area ยังเป็นพิกัดตอนแบน)
 }
 
 impl Quad {
     pub fn new(area: Rect) -> Quad {
-        Quad { area, from: [0.0, 0.0, 1.0, 1.0], shape: area, radius: 0.0, alpha: 1.0, extra: [0.0; 4] }
+        Quad { area, from: [0.0, 0.0, 1.0, 1.0], shape: area, radius: 0.0, alpha: 1.0, extra: [0.0; 4], view: None }
+    }
+
+    // ใช้กับ Look::Funnel
+    pub fn funnel(f: &Funnel, alpha: f32) -> Quad {
+        let area = Place::Funnel(*f).bounds();
+        let v = |y: i32| (y as f32 - f.top) / f.span;
+        let (y0, span) = (f.y0 as i32, f.span as i32); // y0 เป็นจำนวนเต็มอยู่แล้ว (ขอบบนของหน้าต่าง)
+        Quad {
+            area,
+            from: [area.x as f32, v(area.y), area.right() as f32, v(area.bottom())],
+            shape: Rect::new(area.x, y0 - span, 2, 2 * span),
+            radius: 1.0 / (f.y1 - f.y0),
+            alpha,
+            extra: [f.left, f.width, f.pull.0, f.pull.1],
+            view: None,
+        }
     }
 }
 
@@ -490,7 +558,7 @@ const FLOATS: usize = 16; // ต่อจุดมุม
 const MOST_QUADS: usize = 512;
 
 pub struct Pen {
-    shaders: [u32; 8],
+    shaders: [u32; 9],
     buffer: u32,
     used: usize, // จุดมุมที่ใช้ไปแล้วในเฟรมนี้
     now: Option<Look>,
@@ -564,7 +632,9 @@ impl Pen {
             let (cx, cy) = (q.shape.x as f32 + hw, q.shape.y as f32 + hh);
             let [u0, v0, u1, v1] = q.from;
             for (x, y, u, v) in [(x0, y0, u0, v0), (x1, y0, u1, v0), (x0, y1, u0, v1), (x0, y1, u0, v1), (x1, y0, u1, v0), (x1, y1, u1, v1)] {
-                data.extend([x * 2.0 / size.0 as f32 - 1.0, y * 2.0 / size.1 as f32 - 1.0, 0.0, 1.0, u, v, x - cx, y - cy, hw, hh, q.radius, q.alpha].map(f32::to_bits));
+                // การ์ดหาร x y ด้วยค่าที่สี่ (ความลึก) ให้เอง
+                let (sx, sy, depth) = q.view.map_or((x, y, 1.0), |view| view.project(x, y));
+                data.extend([(sx * 2.0 / size.0 as f32 - 1.0) * depth, (sy * 2.0 / size.1 as f32 - 1.0) * depth, 0.0, depth, u, v, x - cx, y - cy, hw, hh, q.radius, q.alpha].map(f32::to_bits));
                 data.extend(q.extra.map(f32::to_bits));
             }
         }
@@ -641,6 +711,18 @@ pub fn self_test(pen: &mut Pen, list: &mut List) -> Outcome<()> {
     let mut q = Quad::new(Rect::new(32, 32, 32, 32));
     q.extra = [1.0, 0.5, 0.0, 1.0];
     pen.draw(list, Look::Flat, size, &[q]);
+    // หน้าต่างที่ถูกดูดลงไอคอน และแผ่นที่มองเอียง (แอนิเมชันเปิด/ปิด)
+    let (funnel, tilted) = (Texture::target(list, 64, 64, false), Texture::target(list, 64, 64, false));
+    list.sources(&[&source]);
+    list.target(&funnel);
+    list.wipe([0.0, 0.0, 0.0, 1.0]);
+    let scene = Rect::new(0, 0, 64, 64);
+    pen.draw(list, Look::Funnel, size, &[Quad::funnel(&Funnel::new(scene, Rect::new(24, 56, 16, 16), 1.0, 0.0), 1.0)]);
+    list.target(&tilted);
+    list.wipe([0.0, 0.0, 0.0, 1.0]);
+    let mut q = Quad::new(scene);
+    q.view = Some(View { rect: scene, scale: 0.5, lean: 0.4 });
+    pen.draw(list, Look::Window, size, &[q]);
     list.run()?;
     list.clear();
 
@@ -665,14 +747,25 @@ pub fn self_test(pen: &mut Pen, list: &mut List) -> Outcome<()> {
         (48, 48, 0xFF4F32, 3), // วิดีโอ
     ]);
     let second = check(&big, "blur", &[(16, 16, 0xFF0000, 12), (48, 16, 0x80007F, 12), (16, 48, 0xFF0000, 24), (48, 48, 0xFF8000, 2)]);
-    for t in [source, sheet, target, small, big].into_iter().chain(planes) {
+    let third = check(&funnel, "funnel", &[
+        (32, 8, 0x008080, 14),  // กลางขอบบน: ครึ่งน้ำเงินครึ่งเขียว
+        (1, 1, 0x000000, 1),    // มุมโค้ง
+        (8, 32, 0x000000, 1),   // ครึ่งทางลงมา ขอบซ้ายอยู่ที่ x = 13.5
+        (32, 60, 0xFF9595, 14), // คอขวดยังเห็นทั้งความกว้างของภาพ: ค่อนไปทางขวา 58%
+    ]);
+    let fourth = check(&tilted, "tilt", &[
+        (16, 16, 0x0000FF, 2),  // ด้านซ้ายใกล้ตา จึงสูงกว่า
+        (43, 15, 0x000000, 1),  // ด้านขวาไกลตา เตี้ยกว่า
+        (31, 45, 0xFF7777, 18), // กลางภาพอยู่ค่อนไปทางขวาของรูป (ไม่คิดความลึก = ได้สีที่อ่อนกว่านี้มาก)
+    ]);
+    for t in [source, sheet, target, small, big, funnel, tilted].into_iter().chain(planes) {
         t.drop_from(list, false);
     }
     list.run()?;
     list.clear();
     free_textures();
     virtio_gpu::finish();
-    first.and(second)?;
+    first.and(second).and(third).and(fourth)?;
     find_top(pen, list)
 }
 
