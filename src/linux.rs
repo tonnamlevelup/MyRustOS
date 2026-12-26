@@ -1837,6 +1837,7 @@ pub fn prepare(elf: &[u8], path: &str, cwd: &str, line: &str) -> Result<(Arc<Spa
         format!("LOGNAME={}", user_name),
         format!("PWD=/{}", seen(&root, cwd)),
         String::from("TERM=linux"),
+        String::from("TERM_PROGRAM=MyRustOS"), // โปรแกรมที่อยากรู้ว่ารันในเทอร์มินัลไหน (fastfetch)
         String::from("LANG=C.UTF-8"),
         String::from(if inside { "SHELL=/bin/bash" } else { "SHELL=/bin/sh" }),
     ];

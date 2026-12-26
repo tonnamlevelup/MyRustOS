@@ -442,6 +442,85 @@ fn introduce(user: &User) {
     add("group", format!("{}:x:{}:", users::group_name(user.gid), user.gid));
 }
 
+// fastfetch ขึ้นชื่อ โลโก้ และเคอร์เนลของ OS เรา (ผู้ใช้ขอ 2026-12-26)
+// ทำผ่านไฟล์ตั้งค่าของมันเอง ไม่ได้แก้ /etc/os-release หรือชื่อที่ uname ตอบ: สองอย่างนั้นโปรแกรมติดตั้งใช้ตัดสินใจว่าจะลงอะไร
+// (ข้างในห้องเป็น Debian จริง และ WSL กับ FreeBSD ก็ตอบ "Linux" ด้วยเหตุผลเดียวกัน)
+fn name_tag() {
+    const MARK: &str = "// Made by My Rust OS";
+    // หน้าต่าง Terminal ตอนเปิดกว้าง 72 ตัว โลโก้กินไป 27: บรรทัดที่ยาวกว่า 45 ตัวจะตัดลงมาทับโลโก้
+    let version = crate::update::VERSION;
+    let text = format!(r#"{MARK} {version}. Take this line out to keep your own changes.
+{{
+  "logo": {{ "type": "file-raw", "source": "/etc/xdg/fastfetch/myrustos.txt", "width": {side}, "height": {rows}, "padding": {{ "top": 2, "left": 1, "right": 2 }} }},
+  "display": {{ "color": {{ "keys": "blue", "title": "yellow" }} }},
+  "modules": [
+    "title", "separator",
+    {{ "type": "os", "format": "My Rust OS {version} {{arch}}" }},
+    "host",
+    {{ "type": "kernel", "format": "MyRustOS {version}, runs Linux 5.15" }},
+    "uptime", "packages", "shell", {{ "type": "display", "key": "Display" }}, "de", "wm", "wmtheme", "theme", "icons", "font", "cursor", "terminal", "terminalfont",
+    "cpu", "gpu", "memory", "swap", "disk", "localip", "battery", "poweradapter", "locale", "break", "colors"
+  ]
+}}
+"#, side = LOGO_SIDE, rows = LOGO_SIDE / 2);
+    let _root = AsUser::root();
+    let folder = format!("{}/etc/xdg/fastfetch", ROOT);
+    let path = format!("{}/config.jsonc", folder);
+    if let Ok(old) = fs::read_any(&path) {
+        // ของเราเองรุ่นนี้แล้ว หรือผู้ใช้แก้เป็นของตัวเอง: ไม่แตะ
+        if old == text.as_bytes() || !old.starts_with(MARK.as_bytes()) {
+            return;
+        }
+    }
+    for folder in [format!("{}/etc/xdg", ROOT), folder.clone()] {
+        let mut fs = FS.lock();
+        if !fs.exists(&folder) && fs.mkdir(&folder).is_err() {
+            return;
+        }
+    }
+    let _ = fs::write_any(&format!("{}/myrustos.txt", folder), logo().as_bytes());
+    let _ = fs::write_any(&path, text.as_bytes());
+}
+
+const LOGO_SIDE: usize = 24; // กว้าง 24 ตัวอักษร สูง 12 แถว (หนึ่งตัวอักษร = สองจุดบนล่าง)
+
+// โลโก้ของ OS: สี่เหลี่ยมมุมมนสี่อันเรียงเป็นรูปเพชร (รูปเดียวกับไอคอนเมนูแอป) เป็นตัวอักษร ▀ ▄ กับรหัสสี
+fn logo() -> String {
+    let dot = |x: usize, y: usize| -> Option<(u8, u8, u8)> {
+        let middle = LOGO_SIDE as f32 / 2.0 - 0.5;
+        let (dx, dy) = (x as f32 - middle, y as f32 - middle);
+        // หมุน 45 องศา: รูปเพชรกลายเป็นตาราง 2 x 2 ธรรมดา
+        let (u, v) = ((dx + dy) * 0.7071, (dy - dx) * 0.7071);
+        let (a, b) = (u.max(-u), v.max(-v));
+        let (near, far, round) = (1.1, 9.3, 2.8);
+        // ห่างจากกลางมุมโค้งเท่าไร (อยู่ในช่วงขอบตรง = 0)
+        let over = |t: f32| (near + round - t).max(t - (far - round)).max(0.0);
+        if over(a) * over(a) + over(b) * over(b) > round * round {
+            return None;
+        }
+        Some(match (u < 0.0, v < 0.0) {
+            (true, true) => (255, 138, 76),    // บน
+            (false, true) => (92, 192, 255),   // ขวา
+            (true, false) => (111, 220, 124),  // ซ้าย
+            (false, false) => (199, 155, 255), // ล่าง
+        })
+    };
+    let mut out = String::new();
+    for row in 0..LOGO_SIDE / 2 {
+        for x in 0..LOGO_SIDE {
+            let paint = |layer: u8, (r, g, b): (u8, u8, u8)| format!("\u{1b}[{};2;{};{};{}m", layer, r, g, b);
+            match (dot(x, row * 2), dot(x, row * 2 + 1)) {
+                (None, None) => out.push(' '),
+                (Some(top), None) => out.push_str(&(paint(38, top) + "▀\u{1b}[0m")),
+                (None, Some(low)) => out.push_str(&(paint(38, low) + "▄\u{1b}[0m")),
+                (Some(top), Some(low)) => out.push_str(&(paint(38, top) + &paint(48, low) + "▀\u{1b}[0m")),
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
 // เตรียมเปิดคำสั่งในห้อง: (เนื้อโปรแกรม bash, path ของมัน, บรรทัดคำสั่ง, โฟลเดอร์เริ่ม, หมายเลขราก)
 pub fn enter(command: &str, cwd: &str) -> Result<(Vec<u8>, String, String, String, u8), String> {
     if !is_installed() {
@@ -449,6 +528,7 @@ pub fn enter(command: &str, cwd: &str) -> Result<(Vec<u8>, String, String, Strin
     }
     let user = users::by_uid(tasks::cred().uid).ok_or("no such user")?;
     introduce(&user);
+    name_tag();
     let number = FS.lock().add_root(ROOT).ok_or("too many separate roots")?;
     let path = format!("{}/usr/bin/bash", ROOT);
     let elf = fs::read_any(&path).map_err(text)?;

@@ -315,7 +315,16 @@ fn about(pid: u32) -> Option<About> {
 
 fn of_process(pid: u32, path: &str) -> Option<Node> {
     let me = tasks::current_process();
-    let task = if pid == me && !matches!(path, "stat" | "status" | "statm") { None } else { Some(tasks::list().into_iter().find(|t| t.id == pid)?) };
+    if pid == 0 {
+        return None; // Linux ไม่มีหมายเลขนี้
+    }
+    let mut task = if pid == me && !matches!(path, "stat" | "status" | "statm") { None } else { Some(tasks::list().into_iter().find(|t| t.id == pid)?) };
+    // หมายเลข 1 ของ Linux = โปรแกรมแรกที่เป็นแม่ของทุกตัว ของเราคือตัว OS เอง (ในตารางงานเป็น "idle" ซึ่งใช้ CPU ที่เหลือทั้งหมด)
+    if let Some(t) = task.as_mut().filter(|t| t.id == 1) {
+        t.name = crate::strbuf::StrBuf::new();
+        t.name.push_str("myos");
+        t.cpu_seconds = 0;
+    }
     let about = about(pid);
     let cred = tasks::cred();
     let mine = pid == me || cred.is_root() || task.as_ref().is_some_and(|t| t.uid == cred.uid);
@@ -468,6 +477,7 @@ fn sizes(pid: u32, memory: usize) -> (u64, u64) {
 fn letter(t: &tasks::TaskInfo, ended: bool) -> char {
     match t.state {
         _ if ended => 'Z',
+        _ if t.id == 1 => 'S',
         tasks::State::Ready => 'R',
         tasks::State::Done(_) => 'Z',
         _ => 'S',

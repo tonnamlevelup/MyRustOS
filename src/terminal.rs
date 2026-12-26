@@ -41,34 +41,70 @@ pub const PIXEL_HEIGHT: i32 = ROWS as i32 * GLYPH_HEIGHT as i32 + 2 * PADDING;
 
 pub const BACKGROUND: Rgb = Rgb(22, 22, 26);
 
-// สีของตัวอักษร เก็บในแต่ละช่องเป็นเลขลำดับ (ประหยัดที่กว่าเก็บ Rgb ทั้งก้อน)
-#[derive(Clone, Copy, PartialEq)]
-#[repr(u8)] // ให้แต่ละค่าใน enum เก็บเป็น u8 หนึ่งไบต์
-enum Color {
-    Normal,
-    Green,
-    Blue,
-    Red,
-    Yellow,
-    Cyan,
-    Magenta,
-    Gray,
-    Inverse, // ตัวเข้มบนพื้นสว่าง (แถบสถานะของ vi, less)
+// สีของช่องหนึ่ง: สีตัวอักษร + สีพื้น
+// สีเก็บเป็นเลข 16 บิต: 0-255 = ตารางสีมาตรฐานของเทอร์มินัล (0-7 ปกติ, 8-15 สว่าง, 16-231 ลูกบาศก์ 6x6x6, 232-255 เทา)
+//   DEFAULT = สีปกติของเรา, บิตบนสุดเป็น 1 = สีเต็มที่เหลือช่องละ 5 บิต (ตาแยกไม่ออก และเก็บได้ในที่เท่าเดิม)
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Color {
+    ink: u16,
+    paper: u16,
+    flip: bool, // สลับตัวอักษรกับพื้น (แถบสถานะของ vi, less)
 }
 
+const DEFAULT: u16 = 0x100;
+
+// ชื่อแบบเดียวกับ enum เดิม: ค่าคงที่ใน struct เรียก Color::Red ได้เหมือนกัน
+#[allow(non_upper_case_globals)]
 impl Color {
-    fn rgb(self) -> Rgb {
-        match self {
-            Color::Normal => Rgb(220, 220, 220),
-            Color::Green => Rgb(110, 210, 130),
-            Color::Blue => Rgb(110, 160, 240),
-            Color::Red => Rgb(240, 100, 90),
-            Color::Yellow => Rgb(230, 200, 100),
-            Color::Cyan => Rgb(100, 210, 220),
-            Color::Magenta => Rgb(220, 130, 220),
-            Color::Gray => Rgb(130, 130, 140),
-            Color::Inverse => BACKGROUND,
+    const Normal: Color = Color::text(DEFAULT);
+    const Red: Color = Color::text(1);
+    const Green: Color = Color::text(2);
+    const Yellow: Color = Color::text(3);
+    const Blue: Color = Color::text(4);
+
+    const fn text(ink: u16) -> Color {
+        Color { ink, paper: DEFAULT, flip: false }
+    }
+
+    // (สีตัวอักษร, สีพื้น) ที่ใช้วาดจริง None = พื้นปกติของหน้าต่าง
+    fn shown(self) -> (Rgb, Option<Rgb>) {
+        let paper = (self.paper != DEFAULT).then(|| shade(self.paper));
+        let ink = match self.ink {
+            DEFAULT => Rgb(220, 220, 220),
+            0 if paper.is_some() || self.flip => BACKGROUND, // ตัวดำบนพื้นสี
+            0 => Rgb(110, 110, 120), // ตัวดำบนพื้นดำ: ให้พออ่านออก
+            n => shade(n),
+        };
+        if self.flip { (paper.unwrap_or(BACKGROUND), Some(ink)) } else { (ink, paper) }
+    }
+
+    // มีพื้นให้เห็นแม้ไม่มีตัวอักษร
+    fn has_paper(self) -> bool {
+        self.flip || self.paper != DEFAULT
+    }
+}
+
+fn shade(n: u16) -> Rgb {
+    const BASIC: [Rgb; 16] = [
+        Rgb(56, 56, 64), Rgb(240, 100, 90), Rgb(110, 210, 130), Rgb(230, 200, 100),
+        Rgb(110, 160, 240), Rgb(220, 130, 220), Rgb(100, 210, 220), Rgb(200, 200, 206),
+        Rgb(130, 130, 140), Rgb(255, 140, 130), Rgb(150, 240, 165), Rgb(250, 225, 140),
+        Rgb(150, 190, 255), Rgb(245, 165, 245), Rgb(145, 235, 245), Rgb(255, 255, 255),
+    ];
+    let wide = |v: u16| ((v & 31) * 255 / 31) as u8;
+    match n {
+        0..=15 => BASIC[n as usize],
+        16..=231 => {
+            let step = |v: u16| if v == 0 { 0 } else { (55 + 40 * v) as u8 };
+            let n = n - 16;
+            Rgb(step(n / 36), step(n / 6 % 6), step(n % 6))
         }
+        232..=255 => {
+            let v = (8 + 10 * (n - 232)) as u8;
+            Rgb(v, v, v)
+        }
+        _ if n & 0x8000 != 0 => Rgb(wide(n >> 10), wide(n >> 5), wide(n)),
+        _ => Rgb(220, 220, 220),
     }
 }
 
@@ -1000,23 +1036,38 @@ impl Terminal {
             's' if !private => self.marked = (self.row, self.col, self.color),
             'u' if !private => self.back_to_mark(),
             'm' => {
-                for &n in &numbers {
-                    self.color = match n {
-                        7 => Color::Inverse,
-                        31 | 91 => Color::Red,
-                        32 | 92 => Color::Green,
-                        33 | 93 => Color::Yellow,
-                        34 | 94 => Color::Blue,
-                        35 | 95 => Color::Magenta,
-                        36 | 96 => Color::Cyan,
-                        90 => Color::Gray,
-                        // ตัวดำบนพื้นสี (แถบสถานะของ tmux): เรามีแค่แบบกลับสี
-                        41..=47 | 100..=107 => Color::Inverse,
-                        49 if self.color == Color::Inverse => Color::Normal,
-                        30 if self.color == Color::Inverse => Color::Inverse,
-                        0 | 27 | 30 | 37 | 39 | 97 => Color::Normal,
-                        _ => self.color, // ตัวหนา ขีดเส้นใต้ สีพื้น: ไม่มี
-                    };
+                let mut rest = numbers.iter().copied();
+                while let Some(n) = rest.next() {
+                    let c = &mut self.color;
+                    match n {
+                        0 => *c = Color::Normal,
+                        7 => c.flip = true,
+                        27 => c.flip = false,
+                        30..=37 => c.ink = n as u16 - 30,
+                        90..=97 => c.ink = n as u16 - 90 + 8,
+                        40..=47 => c.paper = n as u16 - 40,
+                        100..=107 => c.paper = n as u16 - 100 + 8,
+                        39 => c.ink = DEFAULT,
+                        49 => c.paper = DEFAULT,
+                        // 38;5;N = ตาราง 256 สี, 38;2;R;G;B = สีเต็ม (48 = สีพื้น) เลขข้างหลังไม่ใช่คำสั่ง ต้องกินไปด้วย
+                        38 | 48 => {
+                            let color = match rest.next() {
+                                Some(5) => rest.next().map(|v| v.min(255) as u16),
+                                Some(2) => match (rest.next(), rest.next(), rest.next()) {
+                                    (Some(r), Some(g), Some(b)) => {
+                                        let part = |v: usize| (v.min(255) >> 3) as u16;
+                                        Some(0x8000 | part(r) << 10 | part(g) << 5 | part(b))
+                                    }
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            if let Some(color) = color {
+                                if n == 38 { c.ink = color } else { c.paper = color }
+                            }
+                        }
+                        _ => {} // ตัวหนา ขีดเส้นใต้: ไม่มี
+                    }
                 }
             }
             'h' | 'l' if private => {
@@ -1049,7 +1100,7 @@ impl Terminal {
         for col in from..to.min(MAX_COLS) {
             self.chars[row][col] = BLANK;
             self.marks[row][col] = [0; 2];
-            self.colors[row][col] = Color::Normal;
+            self.colors[row][col] = Color { paper: self.color.paper, ..Color::Normal }; // ลบ = ทาด้วยสีพื้นที่ใช้อยู่ (จอ Linux ทำแบบนี้)
         }
     }
 
@@ -1354,7 +1405,7 @@ impl Terminal {
         if self.saved.is_some() {
             return;
         }
-        let used = (0..self.cols).rev().find(|&c| self.chars[0][c] != BLANK || self.colors[0][c] == Color::Inverse).map_or(0, |c| c + 1);
+        let used = (0..self.cols).rev().find(|&c| self.chars[0][c] != BLANK || self.colors[0][c].has_paper()).map_or(0, |c| c + 1);
         self.past.push_back(Line { chars: self.chars[0][..used].to_vec(), marks: self.marks[0][..used].to_vec(), colors: self.colors[0][..used].to_vec() });
         self.pushed += 1;
         if self.view > 0 {
@@ -3033,9 +3084,9 @@ impl Terminal {
             for col in 0..chars.len() {
                 let px = x + PADDING + col as i32 * gw;
                 let py = y + PADDING + row as i32 * gh;
-                let color = colors[col].rgb();
-                if colors[col] == Color::Inverse {
-                    canvas.fill_rect(Rect::new(px, py, gw, gh), Color::Normal.rgb());
+                let (color, paper) = colors[col].shown();
+                if let Some(paper) = paper {
+                    canvas.fill_rect(Rect::new(px, py, gw, gh), paper);
                 }
                 if chars[col] != BLANK {
                     canvas.draw_glyph(px, py, chars[col], color, None);
@@ -3051,7 +3102,7 @@ impl Terminal {
             // เคอร์เซอร์เป็นขีดหนา 2 พิกเซลใต้ตำแหน่งที่จะพิมพ์ตัวถัดไป
             let px = x + PADDING + self.col as i32 * gw;
             let py = y + PADDING + (self.row + self.view) as i32 * gh + gh - 3;
-            canvas.fill_rect(Rect::new(px, py, gw, 2), Color::Normal.rgb());
+            canvas.fill_rect(Rect::new(px, py, gw, 2), Color::Normal.shown().0);
         }
         if let Some((_, thumb)) = self.bar() {
             let strong = self.view > 0 || self.dragging_bar;
