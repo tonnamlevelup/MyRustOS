@@ -10,6 +10,8 @@
 // - จอแต่ละใบ (scanout) เลือกแสดงส่วนไหนของภาพก็ได้: ภาพกว้างใบเดียวแบ่งให้สองจอ = หลายจอ
 // - ลูกศรเมาส์เป็นภาพเล็กอีกชั้นที่การ์ดวาดทับให้เอง (hardware cursor) ขยับโดยไม่ต้องวาดฉากใหม่
 // - สั่งแล้วไม่รอ: การ์ดทำไปขณะที่ CPU ทำอย่างอื่น แต่ก่อนวาดเฟรมถัดไปต้องแน่ใจว่าการ์ดอ่านของเก่าเสร็จแล้ว (settle)
+// - เลิกใช้จอที่สองบนการ์ด 3D ห้ามสั่ง "จอนี้ไม่แสดงอะไร": QEMU ล้มทั้งตัว (มันทิ้งหน้าต่างก่อน แล้วยังวาดลงหน้าต่างนั้นอีก:
+//   "surface_gl_create_texture: assertion failed") เราจึงให้จอนั้นแสดงป้ายเล็ก ๆ แทน แล้ว run.ps1 ซ่อนหน้าต่างขนาดเท่าป้าย
 // - การ์ดไม่ตอบ: รีเซ็ตมัน แล้วกลับไปใช้หน่วยความจำจอแบบเดิมที่ได้ตอนบูต (virtio-vga มีทั้งสองแบบในตัว)
 //
 // สเปก: OASIS VIRTIO 1.2 หัวข้อ "GPU Device"
@@ -72,8 +74,14 @@ struct Gpu {
     places: Vec<Rect>,  // จอแต่ละใบแสดงส่วนไหนของฉาก
     changed: Rect,      // ส่วนที่ส่งไปแล้วรอสั่งขึ้นจอ
     pointer: Option<(u32, Vec<u32>)>, // ภาพลูกศร
+    used: u32,                        // บิตละจอ: เคยแสดงฉากแล้ว
+    note: Option<(u32, Vec<u32>)>,    // ป้าย "ไม่ได้ใช้จอนี้"
     errors: u32,
 }
+
+// ขนาดของป้าย: run.ps1 รู้จักหน้าต่างที่ต้องซ่อนจากสัดส่วน 4:1 นี้ เปลี่ยนต้องเปลี่ยนทั้งสองที่
+const NOTE: Rect = Rect::new(0, 0, 480, 120);
+static PARKED: AtomicBool = AtomicBool::new(false); // จอที่สองกำลังแสดงป้ายอยู่
 
 static GPU: SpinLock<Option<Gpu>> = SpinLock::new(None);
 static ALIVE: AtomicBool = AtomicBool::new(false);
@@ -139,6 +147,8 @@ impl Gpu {
             places: Vec::new(),
             changed: NOTHING,
             pointer: None,
+            used: 0,
+            note: None,
             errors: 0,
         })
     }
@@ -288,8 +298,30 @@ impl Gpu {
             .collect())
     }
 
+    // จอที่เคยใช้กำลังจะไม่ได้ใช้: เตรียมป้ายไว้ให้มัน (ทำครั้งเดียว ใช้ภาพเดิมตลอดไป)
+    fn prepare_note(&mut self, places: usize) -> Result<(), Silent> {
+        let leaving = self.used >> places != 0;
+        if !leaving || self.note.is_some() || self.virtio.features & FEATURE_3D == 0 {
+            return Ok(());
+        }
+        let mut pixels = alloc::vec![0u32; (NOTE.w * NOTE.h) as usize];
+        let format = crate::gfx::PixelFormat { red_shift: 16, green_shift: 8, blue_shift: 0 };
+        let mut c = crate::gfx::Canvas::part(&mut pixels, NOTE, NOTE.w as usize, format);
+        c.fill_rect(NOTE, crate::gfx::Rgb(30, 30, 34));
+        c.draw_text(24, 34, "My Rust OS is not using this display.", crate::gfx::Rgb(236, 236, 240));
+        c.draw_text(24, 62, "Minimize this window. Closing it turns the computer off.", crate::gfx::Rgb(160, 160, 168));
+        let bytes = pixels.len() * 4;
+        if let Some(id) = self.create(BGRX, NOTE.w as usize, NOTE.h as usize, pixels.as_ptr() as u64, bytes)? {
+            // ask ไม่ใช่ post: คำสั่งที่วางไว้โดยไม่กดกริ่ง ทำให้คนถัดไปที่รอ moving == 0 รอไม่จบ
+            self.ask(TRANSFER_2D, &[0, 0, NOTE.w as u32, NOTE.h as u32, 0, 0, id, 0])?;
+            self.note = Some((id, pixels)); // การ์ดยังอ้างถึงก้อนนี้: ห้ามคืน
+        }
+        Ok(())
+    }
+
     fn set_scene(&mut self, base: u64, bytes: usize, width: usize, height: usize, places: &[Rect]) -> Result<bool, Silent> {
         self.wait(|g| g.moving == 0)?;
+        self.prepare_note(places.len())?;
         let Some(id) = self.create(BGRX, width, height, base, bytes)? else { return Ok(false) };
         if self.shown != 0 {
             // จอยังแสดงฉากเดิมจากสำเนาในการ์ดได้ แต่ต้นฉบับใน RAM กำลังจะถูกคืน
@@ -311,7 +343,8 @@ impl Gpu {
     }
 
     // ฉากที่การ์ดวาดเอง (compose.rs) ขึ้นจอแทนฉากเดิมตั้งแต่ flush ครั้งหน้า ภาพเก่าถูกทิ้งให้หลังสลับแล้ว
-    fn set_picture(&mut self, id: u32, places: &[Rect]) {
+    fn set_picture(&mut self, id: u32, places: &[Rect]) -> Result<(), Silent> {
+        self.prepare_note(places.len())?;
         if self.old.is_none() {
             self.old = Some(self.shown);
         } else if self.shown != 0 {
@@ -319,6 +352,7 @@ impl Gpu {
         }
         self.shown = id;
         self.places = places.to_vec();
+        Ok(())
     }
 
     // บอกการ์ดให้ดึงส่วน r ของฉาก จากต้นฉบับที่เริ่มตรงไบต์ offset
@@ -335,12 +369,25 @@ impl Gpu {
             return Ok(());
         }
         if let Some(old) = self.old.take() {
+            let mut parked = false;
             for i in 0..self.outputs {
-                let place = self.places.get(i).copied();
-                let [x, y, w, h] = rect_words(place.unwrap_or(Rect::new(0, 0, 0, 0)));
-                let source = if place.is_some() { self.shown } else { 0 }; // 0 = ปิดจอนี้
+                let (place, source) = match (self.places.get(i), &self.note) {
+                    (Some(place), _) => (*place, self.shown),
+                    (None, Some((note, _))) if self.used & 1 << i != 0 => (NOTE, *note),
+                    // ทำป้ายไม่ได้ (การ์ดไม่มีที่): แสดงภาพเดียวกับจอหลักต่อไป ยังดีกว่าล้ม
+                    (None, None) if self.used & 1 << i != 0 && self.virtio.features & FEATURE_3D != 0 => (self.places[0], self.shown),
+                    _ => (Rect::new(0, 0, 0, 0), 0), // 0 = ปิดจอนี้
+                };
+                let [x, y, w, h] = rect_words(place);
                 self.post(SET_SCANOUT, &[x, y, w, h, i as u32, source])?;
+                if self.places.get(i).is_some() {
+                    self.used |= 1 << i;
+                } else if source != 0 && source != self.shown {
+                    self.post(FLUSH, &[x, y, w, h, source, 0])?;
+                    parked = true;
+                }
             }
+            PARKED.store(parked, Ordering::Relaxed);
             if old != 0 {
                 self.post(UNREF, &[old, 0])?;
             }
@@ -379,6 +426,11 @@ fn with<R>(work: impl FnOnce(&mut Gpu) -> Result<R, Silent>) -> Option<R> {
             serial_println!("virtio-gpu: the card does not answer, going back to the simple screen");
             ALIVE.store(false, Ordering::Release);
             let gpu = guard.take();
+            if let Some(g) = &gpu {
+                for slot in (0..SLOTS).filter(|i| g.free & 1 << i == 0) {
+                    serial_println!("virtio-gpu: waiting for {:x?}", g.slots[slot].request[..52].chunks_exact(4).map(|w| word(w, 0)).collect::<Vec<u32>>());
+                }
+            }
             if !gpu.as_ref().is_some_and(|g| g.virtio.reset()) {
                 // รีเซ็ตไม่ได้ = การ์ดยังอาจเขียน RAM ของเรา ทิ้งหน่วยความจำก้อนนี้ไว้อย่างนั้นปลอดภัยกว่าคืน
                 core::mem::forget(gpu);
@@ -403,8 +455,18 @@ pub fn init() -> bool {
 }
 
 // ขนาดที่จอแต่ละใบอยากได้ (None = ไม่ได้เสียบ)
+// จอที่สองที่เล็กเท่าป้าย: เป็นขนาดที่เราสั่งเอง ไม่ใช่ความต้องการของผู้ใช้
 pub fn displays() -> Vec<Option<(usize, usize)>> {
-    with(|g| g.displays()).unwrap_or_default()
+    let mut sizes = with(|g| g.displays()).unwrap_or_default();
+    for size in sizes.iter_mut().skip(1) {
+        *size = size.filter(|s| s.0 > NOTE.w as usize);
+    }
+    sizes
+}
+
+// จอที่สองแสดงป้ายว่าไม่ได้ใช้อยู่ (เมาส์ในหน้าต่างนั้นไม่ใช่เมาส์ของ desktop)
+pub fn parked() -> bool {
+    PARKED.load(Ordering::Relaxed)
 }
 
 pub fn set_scene(buffer: &[u32], width: usize, height: usize, places: &[Rect]) -> bool {
@@ -424,10 +486,7 @@ pub fn flush() {
 // ---------- สำหรับฉากที่การ์ดประกอบเอง (compose.rs) ----------
 
 pub fn set_picture(id: u32, places: &[Rect]) {
-    with(|g| {
-        g.set_picture(id, places);
-        Ok(())
-    });
+    with(|g| g.set_picture(id, places));
 }
 
 // ทั้งภาพเปลี่ยน ขึ้นจอได้

@@ -109,10 +109,46 @@ if (-not $Simple) {
     $process.StandardInput.WriteLine("mouse_set 1")
     $process.StandardInput.Flush()
     # QEMU opens its window partly outside of the screen: fill the screen instead
-    Add-Type -Namespace MyOS -Name Window -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int how);'
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+namespace MyOS {
+    public static class Window {
+        struct Box { public int Left, Top, Right, Bottom; }
+        delegate bool Each(IntPtr window, IntPtr unused);
+        [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int how);
+        [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr window, int how);
+        [DllImport("user32.dll")] static extern bool EnumWindows(Each each, IntPtr unused);
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+        [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr window, out Box box);
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+        static readonly List<IntPtr> hidden = new List<IntPtr>();
+
+        // The OS cannot take away the window of its second display (QEMU stops with an error if it tries), so it makes that
+        // window very small: 480 x 120, four times as wide as high (NOTE in src/virtio_gpu.rs). Hide it until it is used again.
+        public static void HideUnused(int process) {
+            EnumWindows(delegate(IntPtr window, IntPtr unused) {
+                uint owner;
+                Box box;
+                GetWindowThreadProcessId(window, out owner);
+                if (owner != process || !GetClientRect(window, out box)) return true;
+                bool small = box.Bottom > 0 && box.Right <= 1440 && Math.Abs(box.Right - 4 * box.Bottom) <= 8;
+                if (small && IsWindowVisible(window)) {
+                    hidden.Add(window);
+                    ShowWindowAsync(window, 0);
+                } else if (!small && hidden.Remove(window)) {
+                    ShowWindowAsync(window, 4); // show it, but leave the keyboard where it is
+                }
+                return true;
+            }, IntPtr.Zero);
+        }
+    }
+}
+'@
     while (-not $process.HasExited -and $process.MainWindowHandle -eq 0) { Start-Sleep -Milliseconds 100; $process.Refresh() }
     if (-not $process.HasExited) { [void][MyOS.Window]::ShowWindow($process.MainWindowHandle, 3) }
-    $process.WaitForExit()
+    while (-not $process.WaitForExit(250)) { [MyOS.Window]::HideUnused($process.Id) }
     # it could not even start (no OpenGL on this PC): use the old card
     if ($process.ExitCode -eq 0 -or ((Get-Date) - $start).TotalSeconds -gt 8) { exit $process.ExitCode }
     Write-Host "The 3D graphics card did not start; trying the simple one."

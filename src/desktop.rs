@@ -2567,6 +2567,9 @@ impl Desktop {
 
     // เมาส์ที่บอกตำแหน่งตรง ๆ (แท็บเล็ตของเครื่องเสมือน): x, y เป็นส่วนใน 32768 ของจอนั้น
     pub fn mouse_at(&mut self, monitor: usize, x: i32, y: i32, wheel: i32, buttons: crate::mouse::Buttons) {
+        if monitor > 0 && virtio_gpu::parked() {
+            return;
+        }
         let screen = self.monitor(monitor);
         let (x, y) = (screen.x + x * screen.w / 32768, screen.y + y * screen.h / 32768);
         self.mouse(&MouseEvent { dx: x - self.pointer_x, dy: self.pointer_y - y, wheel, buttons });
