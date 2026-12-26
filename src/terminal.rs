@@ -122,7 +122,7 @@ Bluetooth: bluetooth (list devices), bluetooth search | connect NAME | disconnec
 User programs (ring 3, own memory, talk to the kernel by system calls):
   hello, count, segv, loop, chello, threads, paint, tone [HZ] [MS] (C), lua [FILE]  or  ./FILE [ARGS]  (Ctrl+C stops)
 Linux programs (64-bit, PIE): ./FILE works too, linuxtest checks the support
-Apps: store (App Store), store list | install NAME | remove NAME, tools (commands from Linux Tools), cal [M Y], wallpaper [NAME]
+Apps: store (App Store), store list | install NAME | remove NAME, tools (commands from Linux Tools), cal [M Y], wallpaper [NAME | PICTURE]
 Network: ifconfig, settings [PAGE], ping HOST, nslookup NAME, wget URL [FILE], netsurf [URL or words]
 Keys: Up/Down history, Tab completes, Ctrl+C cancels, Ctrl+L clears, PageUp/PageDown or wheel scrolls
 Desktop: PrtSc takes a picture of the screen (Alt+PrtSc: one window), Win+L locks it, F11 full size
@@ -197,6 +197,7 @@ pub enum Request {
     App(String), // เปิดแอปที่ติดตั้งจาก App Store (ไม่มี = พาไปที่ร้าน)
     Store,
     Wallpaper(usize),
+    Picture(String), // ใช้รูปนี้เป็นพื้นหลัง
     Browser(Option<String>),
     Settings(crate::settings::Page),
     Files(String), // เปิดแอป Files ที่โฟลเดอร์นี้
@@ -1906,14 +1907,20 @@ impl Terminal {
                         let mark = if i == current { "*" } else { " " };
                         let _ = writeln!(self, "{} {}", mark, w.name);
                     }
-                    let _ = writeln!(self, "usage: wallpaper NAME   (saved in settings.cfg)");
+                    if crate::wallpaper::has_copy() {
+                        let _ = writeln!(self, "{} custom", if current == crate::wallpaper::CUSTOM { "*" } else { " " });
+                    }
+                    let _ = writeln!(self, "usage: wallpaper NAME | PICTURE   (saved in settings.cfg)");
                 } else {
-                    match crate::wallpaper::find(args) {
+                    let picture = self.path(args);
+                    let known = crate::wallpaper::find(args).filter(|&i| i != crate::wallpaper::CUSTOM || crate::wallpaper::has_copy());
+                    match known {
+                        None if crate::image::is_image_name(args) && FS.lock().exists(&picture) => self.request = Some(Request::Picture(picture)),
                         Some(index) => {
                             self.request = Some(Request::Wallpaper(index));
                             self.files_changed = true;
                         }
-                        None => self.error("wallpaper: unknown name (type wallpaper to see the list)"),
+                        None => self.error("wallpaper: no such name or picture (type wallpaper to see the list)"),
                     }
                 }
             }

@@ -270,7 +270,7 @@ pub fn load_lake(w: usize, h: usize) {
     let task = crate::tasks::spawn("wallpaper", false, move || {
         match crate::image::decode(include_bytes!("art/lake.jpg")) {
             Ok(image) => {
-                let image = Arc::new(cover(image, w, h));
+                let image = Arc::new(crate::image::fit(image, w, h, false));
                 let old = LAKE.lock().replace(image);
                 drop(old); // คืนหลังปล่อยกุญแจแล้ว
             }
@@ -284,32 +284,6 @@ pub fn load_lake(w: usize, h: usize) {
         Some(id) => crate::tasks::release(id),
         None => LOADING.store(false, Ordering::Release),
     }
-}
-
-// ย่อ/ขยายให้เต็ม w x h พอดี ส่วนที่เกินตัดออกเท่ากันสองข้าง แต่ละจุด = เฉลี่ยจุดต้นทางที่มันทับอยู่
-fn cover(image: Image, w: usize, h: usize) -> Image {
-    if (image.width, image.height) == (w, h) {
-        return image;
-    }
-    // ส่วนของภาพเดิมที่ใช้ (สัดส่วนเท่าจอ)
-    let (cw, ch) = if image.width * h > image.height * w { (image.height * w / h, image.height) } else { (image.width, image.width * h / w) };
-    let (left, top) = ((image.width - cw) / 2, (image.height - ch) / 2);
-    let mut pixels = Vec::with_capacity(w * h);
-    for y in 0..h {
-        let (y0, y1) = (top + y * ch / h, top + ((y + 1) * ch / h).max(y * ch / h + 1));
-        for x in 0..w {
-            let (x0, x1) = (left + x * cw / w, left + ((x + 1) * cw / w).max(x * cw / w + 1));
-            let (mut r, mut g, mut b, mut n) = (0, 0, 0, 0);
-            for sy in y0..y1.min(image.height) {
-                for &p in &image.pixels[sy * image.width + x0..sy * image.width + x1.min(image.width)] {
-                    (r, g, b, n) = (r + (p >> 16 & 255), g + (p >> 8 & 255), b + (p & 255), n + 1);
-                }
-            }
-            let n: u32 = n.max(1);
-            pixels.push((r / n) << 16 | (g / n) << 8 | b / n);
-        }
-    }
-    Image { width: w, height: h, pixels }
 }
 
 pub fn draw_lake(c: &mut Canvas, r: Rect) -> bool {

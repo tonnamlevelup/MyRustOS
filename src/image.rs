@@ -19,7 +19,9 @@ pub struct Image {
     pub pixels: Vec<u32>, // แถวต่อแถว 0x00RRGGBB
 }
 
-const MAX_PIXELS: usize = 4096 * 4096 / 4; // 4 ล้านพิกเซล (16 MB) ใหญ่กว่านี้ไม่รับ กัน heap หมด
+const MAX_PIXELS: usize = 4096 * 4096 / 4; // รูปในเว็บและไอคอน: 4 ล้านพิกเซล (16 MB) ใหญ่กว่านี้ไม่รับ กัน heap หมด
+const MOST_PIXELS: usize = 50_000_000; // รูปที่ผู้ใช้เปิดเอง (4K = 8.3 ล้าน, กล้องมือถือ 12-48 ล้าน)
+const WORK: usize = 16; // ระหว่างถอดใช้ RAM ไม่เกินกี่ไบต์ต่อพิกเซล (JPEG 4:4:4 = 13, PNG 16 บิต = 12 + ไฟล์)
 
 type Result<T> = core::result::Result<T, &'static str>;
 
@@ -30,15 +32,24 @@ pub fn decode(data: &[u8]) -> Result<Image> {
 
 // clear = เก็บความใสของ PNG ไว้ (ดู pixel)
 pub fn decode_as(data: &[u8], clear: bool) -> Result<Image> {
+    decode_within(data, clear, MAX_PIXELS)
+}
+
+// รูปที่ผู้ใช้เลือกเอง: ใหญ่ได้เท่าที่ RAM free ไบต์รับไหว
+pub fn decode_large(data: &[u8], free: usize) -> Result<Image> {
+    decode_within(data, false, (free / WORK).min(MOST_PIXELS))
+}
+
+fn decode_within(data: &[u8], clear: bool, most: usize) -> Result<Image> {
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
-        png(data, clear)
+        png(data, clear, most)
     } else if data.starts_with(&[0xFF, 0xD8]) {
-        Jpeg::decode(data)
+        Jpeg::decode(data, most)
     } else if data.starts_with(b"BM") {
-        bmp(data)
+        bmp(data, most)
     } else if crate::webp::is_webp(data) {
         let (w, h) = crate::webp::dimensions(data).ok_or("the WebP picture is damaged")?;
-        check_size(w, h)?;
+        check_size(w, h, most)?;
         let mut picture = crate::webp::decode(data)?;
         for p in &mut picture.pixels {
             *p = pixel((*p >> 16) as u8, (*p >> 8) as u8, *p as u8, (*p >> 24) as u8, clear);
@@ -48,6 +59,12 @@ pub fn decode_as(data: &[u8], clear: bool) -> Result<Image> {
         Err("GIF pictures are not supported yet")
     } else if data.starts_with(b"<svg") || data.starts_with(b"<?xml") {
         Err("SVG pictures are not supported")
+    } else if data.get(4..8) == Some(b"ftyp") {
+        // ตระกูลไฟล์เดียวกับวิดีโอ: ชื่อย่อยบอกว่าข้างในเป็นอะไร
+        match data.get(8..12) {
+            Some(b"avif" | b"avis") => Err("AVIF pictures are not supported yet, save it as JPEG or PNG"),
+            _ => Err("HEIC pictures are not supported yet, save it as JPEG or PNG"),
+        }
     } else {
         Err("not a PNG, JPEG, WebP or BMP picture")
     }
@@ -94,14 +111,87 @@ pub fn is_image_name(name: &str) -> bool {
     [".png", ".jpg", ".jpeg", ".webp", ".bmp"].iter().any(|e| lower.ends_with(e))
 }
 
-fn check_size(w: usize, h: usize) -> Result<()> {
+fn check_size(w: usize, h: usize, most: usize) -> Result<()> {
     if w == 0 || h == 0 {
         return Err("picture has no pixels");
     }
-    if w > 16384 || h > 16384 || w * h > MAX_PIXELS {
-        return Err("picture is too big (more than 4 million pixels)");
+    if w > 16384 || h > 16384 || w * h > most {
+        return Err(match most {
+            MAX_PIXELS => "picture is too big (more than 4 million pixels)",
+            MOST_PIXELS => "picture is too big (more than 50 million pixels)",
+            _ => "picture is too big for the free memory",
+        });
     }
     Ok(())
+}
+
+// ทำให้ภาพมีขนาด w x h พอดี ไม่บิดสัดส่วน
+// whole = เห็นทั้งภาพ (ที่เหลือเป็นขอบสีเข้มโทนเดียวกับภาพ) ไม่งั้นเต็มกรอบ ส่วนที่เกินตัดออกเท่ากันสองข้าง
+pub fn fit(image: Image, w: usize, h: usize, whole: bool) -> Image {
+    if (image.width, image.height) == (w, h) {
+        return image;
+    }
+    let wide = image.width * h > image.height * w; // กว้างกว่ากรอบ (เทียบสัดส่วน)
+    if !whole {
+        let (cw, ch) = if wide { ((image.height * w / h).max(1), image.height) } else { (image.width, (image.width * h / w).max(1)) };
+        return resample(&image, ((image.width - cw) / 2, (image.height - ch) / 2, cw, ch), w, h);
+    }
+    let (dw, dh) = if wide { (w, (image.height * w / image.width).max(1)) } else { ((image.width * h / image.height).max(1), h) };
+    let small = resample(&image, (0, 0, image.width, image.height), dw, dh);
+    drop(image);
+    let sum = small.pixels.iter().fold([0u64; 3], |s, p| [s[0] + (p >> 16 & 255) as u64, s[1] + (p >> 8 & 255) as u64, s[2] + (p & 255) as u64]);
+    let [r, g, b] = sum.map(|v| (v / small.pixels.len() as u64 / 3) as u32); // สีเฉลี่ยที่มืดลงสามเท่า
+    let mut pixels = vec![r << 16 | g << 8 | b; w * h];
+    let (left, top) = ((w - dw) / 2, (h - dh) / 2);
+    for (y, row) in small.pixels.chunks_exact(dw).enumerate() {
+        pixels[(top + y) * w + left..][..dw].copy_from_slice(row);
+    }
+    Image { width: w, height: h, pixels }
+}
+
+// ส่วน (ซ้าย, บน, กว้าง, สูง) ของภาพ → ภาพขนาด w x h
+// ย่อ = เฉลี่ยทุกจุดที่รวมเป็นจุดเดียว, ขยาย = ไล่สีระหว่างสี่จุดที่อยู่ใกล้ (ไม่เป็นเหลี่ยม)
+fn resample(image: &Image, (left, top, cw, ch): (usize, usize, usize, usize), w: usize, h: usize) -> Image {
+    let mut pixels = Vec::with_capacity(w * h);
+    if cw < w || ch < h {
+        // ตำแหน่งในต้นฉบับเป็นเลข 24.8: (จุดก่อน, จุดถัดไป, อยู่ระหว่างกลางแค่ไหน 0-255)
+        let place = |i: usize, from: usize, to: usize| {
+            let at = (((2 * i + 1) * from * 128 / to).saturating_sub(128)).min((from - 1) * 256);
+            (at / 256, (at / 256 + 1).min(from - 1), (at % 256) as u32)
+        };
+        let columns: Vec<(usize, usize, u32)> = (0..w).map(|x| place(x, cw, w)).collect();
+        for y in 0..h {
+            let (y0, y1, fy) = place(y, ch, h);
+            let row = |y: usize| &image.pixels[(top + y) * image.width + left..][..cw];
+            let (a, b) = (row(y0), row(y1));
+            for &(x0, x1, fx) in &columns {
+                let mut out = 0;
+                for shift in [16, 8, 0] {
+                    let c = |p: u32| p >> shift & 255;
+                    let upper = c(a[x0]) * (256 - fx) + c(a[x1]) * fx;
+                    let lower = c(b[x0]) * (256 - fx) + c(b[x1]) * fx;
+                    out |= (upper * (256 - fy) + lower * fy + 32768) >> 16 << shift;
+                }
+                pixels.push(out);
+            }
+        }
+        return Image { width: w, height: h, pixels };
+    }
+    for y in 0..h {
+        let (y0, y1) = (top + y * ch / h, top + ((y + 1) * ch / h).max(y * ch / h + 1));
+        for x in 0..w {
+            let (x0, x1) = (left + x * cw / w, left + ((x + 1) * cw / w).max(x * cw / w + 1));
+            let (mut r, mut g, mut b, mut n) = (0, 0, 0, 0);
+            for sy in y0..y1.min(image.height) {
+                for &p in &image.pixels[sy * image.width + x0..sy * image.width + x1.min(image.width)] {
+                    (r, g, b, n) = (r + (p >> 16 & 255), g + (p >> 8 & 255), b + (p & 255), n + 1);
+                }
+            }
+            let n: u32 = n.max(1);
+            pixels.push((r / n) << 16 | (g / n) << 8 | b / n);
+        }
+    }
+    Image { width: w, height: h, pixels }
 }
 
 // ย่อรูปให้ไม่เกิน max_w x max_h (คงสัดส่วน) แบบเฉลี่ยสีทุกพิกเซลที่รวมเป็นจุดเดียว (ภาพเนียนกว่าหยิบจุดเดียว)
@@ -333,7 +423,7 @@ fn inflate_block(bits: &mut Bits, out: &mut Vec<u8>, literal: &Huffman, distance
 
 // ======================= PNG =======================
 
-fn png(data: &[u8], clear: bool) -> Result<Image> {
+fn png(data: &[u8], clear: bool, most: usize) -> Result<Image> {
     let mut pos = 8;
     let (mut width, mut height, mut depth, mut color, mut interlace) = (0usize, 0usize, 0u8, 0u8, 0u8);
     let mut palette: Vec<[u8; 3]> = Vec::new();
@@ -351,7 +441,7 @@ fn png(data: &[u8], clear: bool) -> Result<Image> {
                 depth = body[8];
                 color = body[9];
                 interlace = body[12];
-                check_size(width, height)?;
+                check_size(width, height, most)?;
             }
             b"PLTE" => palette = body.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect(),
             b"tRNS" => match color {
@@ -498,7 +588,7 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
 
 // ======================= BMP =======================
 
-fn bmp(data: &[u8]) -> Result<Image> {
+fn bmp(data: &[u8], most: usize) -> Result<Image> {
     let u32_at = |i: usize| -> Result<u32> { data.get(i..i + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).ok_or("BMP is cut short") };
     let offset = u32_at(10)? as usize;
     let width = u32_at(18)? as i32;
@@ -509,7 +599,7 @@ fn bmp(data: &[u8]) -> Result<Image> {
         return Err("only 24 and 32 bit BMP pictures are supported");
     }
     let (w, h) = (width.unsigned_abs() as usize, height.unsigned_abs() as usize);
-    check_size(w, h)?;
+    check_size(w, h, most)?;
     let step = bpp as usize / 8;
     let stride = (w * step + 3) & !3; // แต่ละแถวปัดให้หาร 4 ลงตัว
     let mut pixels = vec![0u32; w * h];
@@ -672,10 +762,11 @@ struct Jpeg {
     mcu_h: usize,
     max_h: usize,
     max_v: usize,
+    most: usize, // รับได้กี่พิกเซล
 }
 
 impl Jpeg {
-    fn decode(data: &[u8]) -> Result<Image> {
+    fn decode(data: &[u8], most: usize) -> Result<Image> {
         let mut j = Jpeg {
             width: 0,
             height: 0,
@@ -690,6 +781,7 @@ impl Jpeg {
             mcu_h: 0,
             max_h: 1,
             max_v: 1,
+            most,
         };
         let mut pos = 2;
         loop {
@@ -767,9 +859,12 @@ impl Jpeg {
         if body.len() < 6 || body[0] != 8 {
             return Err("only 8-bit JPEG is supported");
         }
+        if !self.components.is_empty() {
+            return Err("bad JPEG: two picture headers"); // แต่ละหัวจองที่เพิ่ม: ไฟล์ที่ใส่มาเป็นร้อยหัวจะกิน RAM หมด
+        }
         self.height = u16::from_be_bytes([body[1], body[2]]) as usize;
         self.width = u16::from_be_bytes([body[3], body[4]]) as usize;
-        check_size(self.width, self.height)?;
+        check_size(self.width, self.height, self.most)?;
         let n = body[5] as usize;
         if n != 1 && n != 3 {
             return Err("only grayscale and color (YCbCr) JPEG are supported");
@@ -991,9 +1086,9 @@ impl Jpeg {
     }
 
     // ทุก scan เสร็จแล้ว: คูณตารางปัด + IDCT ทีละบล็อกเป็นภาพของแต่ละส่วน แล้วแปลงสีเป็น RGB
-    fn finish(self) -> Image {
+    fn finish(mut self) -> Image {
         let mut planes: Vec<(Vec<u8>, usize)> = Vec::new();
-        for c in &self.components {
+        for c in &mut self.components {
             let pw = c.blocks_w * 8;
             let mut plane = vec![0u8; pw * c.blocks_h * 8];
             let q = &self.quant[c.quant];
@@ -1028,6 +1123,7 @@ impl Jpeg {
                 }
             }
             planes.push((plane, pw));
+            c.coefs = Vec::new(); // ใช้เสร็จแล้ว คืน RAM ก่อนจองที่ของภาพ
         }
         let (w, h) = (self.width, self.height);
         let mut pixels = vec![0u32; w * h];

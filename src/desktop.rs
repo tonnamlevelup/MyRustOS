@@ -517,6 +517,9 @@ enum MenuCmd {
     Refresh,
     OpenTerminal,
     NextWallpaper,
+    UsePicture(usize),       // ไอคอนรูปบน desktop → พื้นหลัง
+    FilesUsePicture(usize),  // แถวที่เลือกใน Files
+    ViewerUsePicture(usize), // รูปที่เปิดอยู่ใน Image Viewer
     SwitchTheme, // มืด <-> สว่าง
     About,
     Restore(usize),
@@ -760,7 +763,7 @@ impl Desktop {
         self.height = height as i32;
         self.second = layout.second.map(|(w, h)| Rect::new(self.width, 0, w as i32, h as i32));
         self.card_pointer = None;
-        art::load_lake(width, height);
+        self.prepare_wallpaper();
         self.move_pointer(0, 0);
         self.drag = None;
         self.snap = None;
@@ -796,7 +799,9 @@ impl Desktop {
         crate::linux::log_in(user.uid);
         self.user = user.name;
         self.home = user.home;
+        wallpaper::forget(); // รูปของคนก่อน
         self.wallpaper = wallpaper::load();
+        self.prepare_wallpaper();
         crate::letters::load();
         crate::theme_choice::load();
         crate::anim::load();
@@ -893,6 +898,7 @@ impl Desktop {
         self.user.clear();
         self.home.clear();
         self.wallpaper = 0;
+        wallpaper::forget();
         crate::smooth::set(true);
         self.wobbles.clear();
         self.anim = None; // ภาพหน้าต่างของคนเก่า
@@ -1371,6 +1377,7 @@ impl Desktop {
         match action {
             Some(settings::Action::Wallpaper(i)) => self.set_wallpaper(i),
             Some(settings::Action::LookChanged) => self.mark_all(),
+            Some(settings::Action::PickPicture) => self.pick_picture(),
             Some(settings::Action::Motion(closing)) => self.show_motion(closing),
             Some(settings::Action::Wobble) => {
                 self.stop_wobbles();
@@ -2102,14 +2109,47 @@ impl Desktop {
     fn activate(&mut self, action: MenuAction) {
         match action {
             MenuAction::Open(kind) => self.open(kind),
-            MenuAction::NextWallpaper => self.set_wallpaper((self.wallpaper + 1) % wallpaper::WALLPAPERS.len()),
+            MenuAction::NextWallpaper => {
+                let count = wallpaper::WALLPAPERS.len() + wallpaper::has_copy() as usize; // รูปของตัวเองอยู่ท้ายสุด ถ้ามี
+                self.set_wallpaper((self.wallpaper + 1) % count)
+            }
         }
     }
 
     fn set_wallpaper(&mut self, index: usize) {
         self.wallpaper = index;
         wallpaper::save(index); // เขียน settings.cfg แล้วงาน disksync บันทึกลงดิสก์ให้
+        self.prepare_wallpaper();
+        for win in self.windows.iter_mut().flatten() {
+            if let App::Settings(s) = &mut win.app {
+                s.wallpaper_is(index);
+            }
+        }
         self.mark_all();
+    }
+
+    // ภาพต้องพอดีจอตอนนี้ (พร้อมอยู่แล้ว = ไม่ทำอะไร)
+    fn prepare_wallpaper(&mut self) {
+        let size = (self.width as usize, self.height as usize);
+        art::load_lake(size.0, size.1);
+        if self.wallpaper == wallpaper::CUSTOM { wallpaper::prepare(size) } else { wallpaper::rest() }
+    }
+
+    fn use_picture(&mut self, path: Option<String>) {
+        if let Some(path) = path {
+            wallpaper::use_file(path, (self.width as usize, self.height as usize));
+        }
+    }
+
+    // ช่อง "Your picture" ใน Settings: เปิดโฟลเดอร์ที่น่าจะมีรูป แล้วบอกว่าทำยังไงต่อ
+    fn pick_picture(&mut self) {
+        let has = |name: &str| {
+            let dir = crate::fs::join(&self.home, name);
+            FS.lock().list_dir(&dir).iter().any(|e| crate::image::is_image_name(&e.name)).then_some(dir)
+        };
+        let dir = has("Downloads").or_else(|| has("Pictures")).unwrap_or_else(|| self.home.clone());
+        self.open_files(&dir);
+        self.show_toast(String::from("Right-click a picture, then Set as wallpaper"));
     }
 
     fn show_toast(&mut self, text: String) {
@@ -2988,7 +3028,12 @@ impl Desktop {
                 key("Up one folder", "Backspace", Key::Char('\u{8}'), true),
                 item("Trash", "", MenuCmd::OpenTrash, true),
             ],
-            ("View", App::Viewer(_)) => vec![key("Next picture", "Right", Key::Right, true), key("Previous picture", "Left", Key::Left, true)],
+            ("View", App::Viewer(_)) => vec![
+                key("Next picture", "Right", Key::Right, true),
+                key("Previous picture", "Left", Key::Left, true),
+                separator(),
+                item("Set as wallpaper", "", MenuCmd::ViewerUsePicture(slot), true),
+            ],
             ("Controls", _) => vec![
                 key("Play / Pause", "Space", Key::Char(' '), true),
                 separator(),
@@ -3257,6 +3302,7 @@ impl Desktop {
                 let in_trash = matches!(self.windows.get(slot), Some(Some(Window { app: App::Files(f), .. })) if f.in_trash());
                 let can_paste = self.clipboard.is_some() && !in_trash;
                 let zips = matches!(self.windows.get(slot), Some(Some(Window { app: App::Files(f), .. })) if f.chosen_paths().iter().all(|p| crate::archive::is_zip(p)));
+                let picture = matches!(self.windows.get(slot), Some(Some(Window { app: App::Files(f), .. })) if matches!(f.chosen_paths().as_slice(), [one] if crate::image::is_image_name(one)));
                 match files_menu {
                     Some(Some(_)) if in_trash => self.open_menu(x, y, vec![
                         item("Restore", "", MenuCmd::FilesRestore(slot), true),
@@ -3266,7 +3312,7 @@ impl Desktop {
                     ]),
                     Some(Some(_)) => self.open_menu(x, y, vec![
                         item("Open", "Enter", MenuCmd::FilesOpen(slot), true),
-                        if zips { item("Extract", "", MenuCmd::FilesUnzip(slot), true) } else { item("Compress to zip", "", MenuCmd::FilesZip(slot), true) },
+                        if picture { item("Set as wallpaper", "", MenuCmd::FilesUsePicture(slot), true) } else if zips { item("Extract", "", MenuCmd::FilesUnzip(slot), true) } else { item("Compress to zip", "", MenuCmd::FilesZip(slot), true) },
                         separator(),
                         item("Copy", "", MenuCmd::FilesCopy(slot), true),
                         item("Cut", "", MenuCmd::FilesCut(slot), true),
@@ -3296,7 +3342,11 @@ impl Desktop {
         let items = match hit {
             Some(i) => vec![
                 item("Open", "Enter", MenuCmd::Open(i), true),
-                item("Open in NetSurf", "", MenuCmd::OpenInBrowser(i), !hit_dir),
+                if matches!(self.icon_group(i).as_slice(), [one] if crate::image::is_image_name(one)) {
+                    item("Set as wallpaper", "", MenuCmd::UsePicture(i), !hit_dir)
+                } else {
+                    item("Open in NetSurf", "", MenuCmd::OpenInBrowser(i), !hit_dir)
+                },
                 if self.icon_group(i).iter().all(|p| crate::archive::is_zip(p)) { item("Extract", "", MenuCmd::Unzip(i), true) } else { item("Compress to zip", "", MenuCmd::Zip(i), true) },
                 separator(),
                 item("Copy", "", MenuCmd::Copy(i), true),
@@ -3555,6 +3605,7 @@ impl Desktop {
             Some(Request::Store) => self.open_store(""),
             Some(Request::TaskManager) => self.open(AppKind::TaskManager),
             Some(Request::Wallpaper(index)) => self.set_wallpaper(index),
+            Some(Request::Picture(path)) => self.use_picture(Some(path)),
             Some(Request::Browser(address)) => self.open_browser(address),
             Some(Request::Settings(page)) => self.open_settings(page),
             Some(Request::Files(dir)) => self.open_files(&dir),
@@ -3721,8 +3772,12 @@ impl Desktop {
                 self.show_toast(String::from(text));
             }
         }
-        if art::take_changed() {
-            art::load_lake(self.width as usize, self.height as usize); // จอเปลี่ยนขนาดระหว่างที่ทำภาพอยู่ (ขนาดตรงแล้ว = ไม่ทำอะไร)
+        let (ready, chosen) = wallpaper::news();
+        if chosen && self.login.is_none() {
+            self.set_wallpaper(wallpaper::CUSTOM);
+        }
+        if art::take_changed() || ready {
+            self.prepare_wallpaper(); // จอเปลี่ยนขนาดระหว่างที่ทำภาพอยู่ (ขนาดตรงแล้ว = ไม่ทำอะไร)
             self.mark_all();
         }
         self.reap_apps();
@@ -5560,6 +5615,15 @@ impl Desktop {
             }
             MenuCmd::OpenTerminal => self.open(AppKind::Terminal),
             MenuCmd::NextWallpaper => self.activate(MenuAction::NextWallpaper),
+            MenuCmd::UsePicture(i) => self.use_picture(self.icon_path(i)),
+            MenuCmd::FilesUsePicture(slot) => {
+                let path = if let Some(Some(Window { app: App::Files(f), .. })) = self.windows.get(slot) { f.selected_path() } else { None };
+                self.use_picture(path);
+            }
+            MenuCmd::ViewerUsePicture(slot) => {
+                let path = if let Some(Some(Window { app: App::Viewer(v), .. })) = self.windows.get(slot) { Some(String::from(v.path())) } else { None };
+                self.use_picture(path);
+            }
             MenuCmd::SwitchTheme => {
                 crate::theme_choice::choose(!crate::theme::light());
                 self.mark_all();

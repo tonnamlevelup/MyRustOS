@@ -1,4 +1,4 @@
-// viewer.rs — แอป Image Viewer: เปิดรูป PNG / JPEG / BMP จากระบบไฟล์
+// viewer.rs — แอป Image Viewer: เปิดรูป PNG / JPEG / WebP / BMP จากระบบไฟล์
 //
 // - ถอดรูปในงานเบื้องหลัง (รูปใหญ่ใช้เวลาเป็นวินาที) ระหว่างนั้นหน้าจอยังลื่น แสดง "Loading..."
 // - ย่อให้พอดีหน้าต่าง รูปเล็กขยายเป็นจำนวนเท่าเต็ม (2x 3x) ให้พิกเซลคมแบบที่ผู้ใช้ชอบ
@@ -68,6 +68,10 @@ impl Viewer {
         viewer
     }
 
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
     pub fn title(&self) -> String {
         alloc::format!("{} - Image Viewer", fs::base_name(&self.path))
     }
@@ -85,7 +89,7 @@ impl Viewer {
         let path = self.path.clone();
         let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
         let spawned = tasks::spawn("decode", true, move || {
-            let result = fs::read_any(&path).map_err(|_| "cannot read the file").and_then(|data| image::decode(&data)).map(|picture| {
+            let result = fs::read_any(&path).map_err(|_| "cannot read the file").and_then(|data| image::decode_large(&data, crate::heap::free_bytes() / 2)).map(|picture| {
                 let original = (picture.width, picture.height);
                 // เก็บไม่เกินขนาดจอใหญ่สุดที่รองรับ ประหยัด RAM (รูปกล้อง 4000x3000 = 48 MB ถ้าไม่ย่อ)
                 (image::shrink(picture, 1920, 1200), original)

@@ -17,7 +17,7 @@ use crate::spin::SpinLock;
 use crate::tasks::{self, AsUser};
 use crate::users::{self, User};
 use crate::anim::MOTIONS;
-use crate::wallpaper::{self, WALLPAPERS};
+use crate::wallpaper::{self, CUSTOM, WALLPAPERS};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -90,6 +90,7 @@ fn matches(page: &(Page, &str, Icon, &str), word: &str) -> bool {
 
 pub enum Action {
     Wallpaper(usize),
+    PickPicture, // เลือกรูปของตัวเองเป็นพื้นหลัง: พาไปที่ Files
     LookChanged, // สลับฟอนต์หรือธีม ต้องวาดใหม่ทั้งจอ
     LanguageChanged, // ป้ายภาษาบนแถบบนต้องวาดใหม่
     Motion(bool),    // เลือกแอนิเมชันใหม่ (true = ตอนปิด): เล่นให้ดู
@@ -192,6 +193,11 @@ impl Settings {
         self.read_users();
     }
 
+    // พื้นหลังเปลี่ยนจากที่อื่น (เมนูของไฟล์, Terminal)
+    pub fn wallpaper_is(&mut self, index: usize) {
+        self.wallpaper = index;
+    }
+
     pub fn resize(&mut self, w: i32, h: i32) {
         self.width = w;
         self.height = h;
@@ -202,6 +208,9 @@ impl Settings {
         let up = now / crate::pic::TIMER_HZ;
         let clock = core::mem::replace(&mut self.up, up) != up && self.page == Page::About;
         let mut network = (self.network.update(now) && self.page == Page::Network) || clock;
+        if self.page == Page::Personalization && now % 20 < 2 {
+            wallpaper::want_thumb();
+        }
         if self.page == Page::About && now % 10 < 2 {
             let stage = crate::update::stage();
             network |= stage != self.stage;
@@ -285,15 +294,15 @@ impl Settings {
 
     fn paper_rect(&self, i: usize) -> Rect {
         let b = self.body();
-        let w = ((b.w - 24) / 3).min(170);
-        let (col, row) = (i as i32 % 3, i as i32 / 3);
-        Rect::new(b.x + col * (w + 12), b.y + 70 + row * 130, w, 96)
+        let w = ((b.w - 36) / 4).min(137);
+        let (col, row) = (i as i32 % 4, i as i32 / 4);
+        Rect::new(b.x + col * (w + 12), b.y + 70 + row * 108, w, 77)
     }
 
-    // ตัวเลือกใต้ภาพพื้นหลัง: แถว row (ตัวอักษร, ธีม, ตอนเปิด, ตอนปิด, ตอนลาก) ช่องที่ i
+    // ตัวเลือกใต้ภาพพื้นหลัง: แถว row (ตัวอักษร, ธีม, ตอนเปิด, ตอนปิด, ตอนลาก, การวางรูปของตัวเอง) ช่องที่ i
     fn look_rect(&self, row: i32, i: usize) -> Rect {
         let b = self.body();
-        Rect::new(b.x + 142 + i as i32 * 112, b.y + 334 + row * 40, 108, 34)
+        Rect::new(b.x + 142 + i as i32 * 112, b.y + 290 + row * 40, 108, 34)
     }
 
     fn language_rect(&self, i: usize) -> Rect {
@@ -628,9 +637,17 @@ impl Settings {
                 self.click_bluetooth(x, y);
             }
             Page::Personalization => {
-                if let Some(i) = (0..WALLPAPERS.len()).find(|&i| self.paper_rect(i).contains(x, y)) {
+                if let Some(i) = (0..=CUSTOM).find(|&i| self.paper_rect(i).contains(x, y)) {
+                    // ช่องรูปของตัวเอง: ยังไม่มีรูป หรือใช้อยู่แล้ว (= อยากเปลี่ยน) ไปเลือกไฟล์
+                    if i == CUSTOM && (self.wallpaper == CUSTOM || !wallpaper::has_copy()) {
+                        return Some(Action::PickPicture);
+                    }
                     self.wallpaper = i;
                     return Some(Action::Wallpaper(i));
+                }
+                if let Some(i) = (0..2).find(|&i| self.wallpaper == CUSTOM && self.look_rect(5, i).contains(x, y)) {
+                    wallpaper::set_whole(i == 1);
+                    return Some(Action::Wallpaper(CUSTOM));
                 }
                 if let Some(i) = (0..2).find(|&i| self.look_rect(0, i).contains(x, y)) {
                     crate::letters::choose(i == 0);
@@ -988,7 +1005,7 @@ impl Settings {
 
     fn draw_papers(&self, c: &mut Canvas, x: i32, y: i32, b: Rect) {
         c.draw_text(b.x, b.y + 42, "Wallpaper (each user has their own)", DIM.now());
-        for (i, w) in WALLPAPERS.iter().enumerate() {
+        for (i, name) in WALLPAPERS.iter().map(|w| w.name).chain(["Your picture"]).enumerate() {
             let r = self.paper_rect(i);
             let r = Rect::new(r.x + x, r.y + y, r.w, r.h);
             wallpaper::preview(c, i, r);
@@ -996,21 +1013,24 @@ impl Settings {
                 c.stroke_rect(Rect::new(r.x - 3, r.y - 3, r.w + 6, r.h + 6), ACCENT);
                 c.stroke_rect(Rect::new(r.x - 2, r.y - 2, r.w + 4, r.h + 4), ACCENT);
             }
-            c.draw_text(r.x + 2, r.bottom() + 6, w.name, if i == self.wallpaper { ACCENT } else { TEXT.now() });
+            c.draw_text(r.x + 2, r.bottom() + 6, name, if i == self.wallpaper { ACCENT } else { TEXT.now() });
         }
     }
 
     fn draw_looks(&self, c: &mut Canvas, x: i32, y: i32, b: Rect) {
         let motion = |closing: bool| MOTIONS.map(|(m, name)| (name, crate::anim::chosen(closing) == m));
         let (smooth, light, wobbly) = (crate::smooth::on(), crate::theme::light(), crate::wobble::on());
-        let rows: [(&str, &[(&str, bool)], &str); 5] = [
+        let whole = wallpaper::whole();
+        let rows: [(&str, &[(&str, bool)], &str); 6] = [
             ("Text", &[("Smooth", smooth), ("Pixel", !smooth)], "Terminal and Editor: pixels"),
             ("Theme", &[("Dark", !light), ("Light", light)], "Terminal: always dark"),
             ("Opening an app", &motion(false), ""),
             ("Closing an app", &motion(true), ""),
             ("Dragging", &[("Wobbly", wobbly), ("Plain", !wobbly)], "Windows bend like jelly"),
+            ("Your picture", &[("Fill", !whole), ("Whole", whole)], "Whole: nothing is cut off"),
         ];
-        for (row, (label, choices, note)) in rows.into_iter().enumerate() {
+        let shown = if self.wallpaper == CUSTOM { 6 } else { 5 };
+        for (row, (label, choices, note)) in rows.into_iter().take(shown).enumerate() {
             let at = |i: usize| {
                 let r = self.look_rect(row as i32, i);
                 Rect::new(r.x + x, r.y + y, r.w, r.h)

@@ -1,0 +1,10 @@
+[package]
+name = "imagetest"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[profile.release]
+debug-assertions = true
+overflow-checks = true
