@@ -109,12 +109,13 @@ if (-not $Simple) {
     $process.StandardInput.WriteLine("mouse_set 1")
     $process.StandardInput.Flush()
     # QEMU opens its window partly outside of the screen: fill the screen instead
-    Add-Type -TypeDefinition @'
+    # (a PowerShell window keeps the types of earlier runs: change the name when the code below changes, or the old one stays)
+    if (-not ("MyOS.DisplayWindows1" -as [type])) { Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 namespace MyOS {
-    public static class Window {
+    public static class DisplayWindows1 {
         struct Box { public int Left, Top, Right, Bottom; }
         delegate bool Each(IntPtr window, IntPtr unused);
         [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int how);
@@ -145,10 +146,10 @@ namespace MyOS {
         }
     }
 }
-'@
+'@ }
     while (-not $process.HasExited -and $process.MainWindowHandle -eq 0) { Start-Sleep -Milliseconds 100; $process.Refresh() }
-    if (-not $process.HasExited) { [void][MyOS.Window]::ShowWindow($process.MainWindowHandle, 3) }
-    while (-not $process.WaitForExit(250)) { [MyOS.Window]::HideUnused($process.Id) }
+    if (-not $process.HasExited) { [void][MyOS.DisplayWindows1]::ShowWindow($process.MainWindowHandle, 3) }
+    while (-not $process.WaitForExit(250)) { [MyOS.DisplayWindows1]::HideUnused($process.Id) }
     # it could not even start (no OpenGL on this PC): use the old card
     if ($process.ExitCode -eq 0 -or ((Get-Date) - $start).TotalSeconds -gt 8) { exit $process.ExitCode }
     Write-Host "The 3D graphics card did not start; trying the simple one."
